@@ -1,0 +1,97 @@
+{{- $image := printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) }}
+{{- $hookDir := dir .Values.hookInstallPath }}
+{{- $nriDir := dir .Values.nriSocketPath }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ .Release.Name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: overlay-nri
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: overlay-nri
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  updateStrategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: overlay-nri
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: overlay-nri
+          image: {{ $image }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --socket-path={{ .Values.nriSocketPath }}
+            - --hook-path={{ .Values.hookInstallPath }}
+            - --plugin-name={{ .Values.pluginName }}
+            - --plugin-idx={{ .Values.pluginIdx }}
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              # Only DAC_OVERRIDE is needed to connect to containerd's 0700 /var/run/nri/nri.sock
+              # and atomically install the hook binary into /opt/overlay-nri/bin.
+              add: ["DAC_OVERRIDE"]
+          livenessProbe:
+            exec:
+              command: ["/overlay-nri", "--health-check", "--socket-path={{ .Values.nriSocketPath }}"]
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            failureThreshold: 3
+          readinessProbe:
+            exec:
+              command: ["/overlay-nri", "--health-check", "--socket-path={{ .Values.nriSocketPath }}"]
+            initialDelaySeconds: 2
+            periodSeconds: 10
+            failureThreshold: 3
+          volumeMounts:
+            - name: nri-socket
+              mountPath: {{ $nriDir }}
+            - name: hook-bin
+              mountPath: {{ $hookDir }}
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        - name: nri-socket
+          hostPath:
+            path: {{ $nriDir }}
+            type: Directory
+        - name: hook-bin
+          hostPath:
+            path: {{ $hookDir }}
+            type: DirectoryOrCreate
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
