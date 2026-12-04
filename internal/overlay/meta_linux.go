@@ -32,6 +32,8 @@ import (
 
 const (
 	legacyMergedDir         = "merged"
+	legacyOpaqueFile        = "opaque-dirs.json"
+	legacyGenerationFile    = "generation.json"
 	xattrTrustedOpaque      = "trusted.overlay.opaque"
 	xattrUserOpaque         = "user.overlay.opaque"
 	xattrTrustedWhiteout    = "trusted.overlay.whiteout"
@@ -91,6 +93,7 @@ func prepareRootDiskAt(rootFD int, imageRef, imageDigest string, reset bool) (Ba
 		if err := writeBaseImageMetaAt(metaFD, meta); err != nil {
 			return BaseImageMeta{}, err
 		}
+		clearLegacyMetaFilesAt(metaFD)
 		return meta, nil
 	}
 
@@ -116,6 +119,7 @@ func prepareRootDiskAt(rootFD int, imageRef, imageDigest string, reset bool) (Ba
 		if err := writeBaseImageMetaAt(metaFD, meta); err != nil {
 			return BaseImageMeta{}, err
 		}
+		clearLegacyMetaFilesAt(metaFD)
 		return meta, nil
 	}
 
@@ -149,6 +153,7 @@ func prepareRootDiskAt(rootFD int, imageRef, imageDigest string, reset bool) (Ba
 		if err := writeBaseImageMetaAt(metaFD, *existing); err != nil {
 			return BaseImageMeta{}, err
 		}
+		clearLegacyMetaFilesAt(metaFD)
 	}
 
 	return *existing, nil
@@ -244,6 +249,9 @@ func removeEntryAt(parentFD int, name string) error {
 		}
 		return err
 	}
+	// Ensure 0000/0500 directories (such as kernel work/work or user-chmodded
+	// dirs in upper/) can always be traversed and unlinked even under rootless.
+	_ = unix.Fchmod(childFD, 0o700)
 	names, err := readDirNamesAt(childFD)
 	if err != nil {
 		_ = unix.Close(childFD)
@@ -398,4 +406,10 @@ func promoteXattrFD(fd int, fromAttr, toAttr string) error {
 		return fmt.Errorf("remove %s: %w", fromAttr, err)
 	}
 	return nil
+}
+
+func clearLegacyMetaFilesAt(metaFD int) {
+	for _, f := range []string{legacyOpaqueFile, legacyGenerationFile} {
+		_ = unix.Unlinkat(metaFD, f, 0)
+	}
 }

@@ -70,10 +70,14 @@ func TestPrepareRootDiskPinResetAndXattrMigration(t *testing.T) {
 	if err := unix.Setxattr(opaqueDir, xattrTrustedOpaque, []byte("y"), 0); err != nil {
 		t.Fatalf("set trusted.overlay.opaque: %v", err)
 	}
-	// Simulate pre-userxattr metadata (no XattrNamespace field).
+	// Simulate pre-userxattr metadata (no XattrNamespace field) and stale legacy files.
 	legacyMeta := `{"imageRef":"ubuntu:24.04","imageDigest":"sha256:aaa"}`
 	if err := os.WriteFile(filepath.Join(root, MetaDir, BaseImageFile), []byte(legacyMeta), 0o600); err != nil {
 		t.Fatalf("write legacy meta: %v", err)
+	}
+	legacyOpaque := filepath.Join(root, MetaDir, legacyOpaqueFile)
+	if err := os.WriteFile(legacyOpaque, []byte(`["replaced"]`), 0o600); err != nil {
+		t.Fatalf("write legacy opaque: %v", err)
 	}
 
 	// 3. Mismatched digest must be refused when upper/ is non-empty.
@@ -96,6 +100,18 @@ func TestPrepareRootDiskPinResetAndXattrMigration(t *testing.T) {
 	}
 	if _, err := unix.Getxattr(opaqueDir, xattrTrustedOpaque, buf); err == nil {
 		t.Fatalf("expected trusted.overlay.opaque to be removed after migration")
+	}
+	if _, err := os.Stat(legacyOpaque); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy opaque-dirs.json to be removed after migration, err=%v", err)
+	}
+
+	// Create a 0000 mode directory in upper/ to ensure reset handles restricted dirs.
+	lockedDir := filepath.Join(root, UpperDir, "locked")
+	if err := os.MkdirAll(filepath.Join(lockedDir, "sub"), 0o755); err != nil {
+		t.Fatalf("mkdir locked: %v", err)
+	}
+	if err := os.Chmod(lockedDir, 0); err != nil {
+		t.Fatalf("chmod 0000: %v", err)
 	}
 
 	// 5. Reset wipes upper/ and bumps RebaseCount, allowing a new base digest.
