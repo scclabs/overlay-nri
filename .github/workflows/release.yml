@@ -76,5 +76,5 @@ jobs:
         run: |
           echo "$GHCR_TOKEN" | helm registry login "${REGISTRY}" -u "${GITHUB_ACTOR}" --password-stdin
           VERSION="${GITHUB_REF_NAME#v}"
-          helm package charts/overlay-nri --version "${VERSION}" --app-version "${GITHUB_REF_NAME}"
+          helm package charts/overlay-nri --version "${VERSION}" --app-version "${VERSION}"
           helm push overlay-nri-*.tgz "${CHART_REPOSITORY}"

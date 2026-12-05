@@ -1,23 +1,47 @@
 # overlay-nri
 
-Stateless, zero-port Kubernetes containerd NRI plugin for unprivileged persistent OverlayFS container root filesystems.
+`overlay-nri` (`v0.1.1`) is a stateless, zero-port Kubernetes containerd NRI plugin for unprivileged persistent OverlayFS container root filesystems.
 
 Any Pod that attaches an RWO block PVC (e.g. Ceph RBD, VAST Block, or `scclabs/loop-csi`) can opt in via Pod annotations and receive full-rootfs persistence without granting the container `CAP_SYS_ADMIN`, `CAP_MKNOD`, or `SeccompProfile: Unconfined`.
 
-## Pod Annotations
+## Core Capabilities
 
-Replace `<c>` with the target container name:
+- **Unprivileged persistence**: Assembles a `userxattr` OverlayFS root filesystem in an OCI `CreateContainer` hook before `pivot_root` and `RuntimeDefault` Seccomp setup.
+- **Zero-port, zero-RBAC DaemonSet**: Connects only to `/var/run/nri/nri.sock` with `automountServiceAccountToken: false`, `readOnlyRootFilesystem: true`, and `DAC_OVERRIDE` only.
+- **Fast NRI hook injection**: Performs zero disk I/O in NRI `CreateContainer` to stay well under containerd's 2s `plugin_request_timeout`.
+- **Lifecycle controls**: Supports atomic rootfs reset (`reset.<c>`), `/dev/shm` sizing (`shm-size-percent.<c>`), and base image digest pinning (`base-digest.<c>`).
+- **Hardened mount handling**: Uses `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` for `.meta/base-image.json` and `openat2(RESOLVE_IN_ROOT)` to preserve submounts.
 
-| Annotation | Required | Example | Behavior |
-| --- | --- | --- | --- |
-| `overlay.nri.scclabs.dev/mount.<c>` | Yes | `/mnt/.devbox-rootdisk` | Extracts the PVC host path, removes it from container mounts, and injects the OCI `CreateContainer` hook to assemble a `userxattr` OverlayFS root |
-| `overlay.nri.scclabs.dev/reset.<c>` | No | `"true"` | Atomically clears `upper/` and `work/` before mounting and pins the new digest |
-| `overlay.nri.scclabs.dev/shm-size-percent.<c>` | No | `"50"` | Remounts `/dev/shm` tmpfs to `1-100%` of the container's cgroup memory limit |
-| `overlay.nri.scclabs.dev/base-image.<c>` | No | `ubuntu:24.04` | Optional base image name override (for containerd `< 2.1` where NRI `Container.Image` is absent) |
-| `overlay.nri.scclabs.dev/base-digest.<c>` | No | `sha256:...` | Optional immutable base digest pin (takes precedence over NRI `Container.Image.Digest`) |
+## Quick Start
 
-## Security Model
+### 1. Install the DaemonSet
 
-- **Zero network ports, zero TLS certs, zero K8s API access** (`automountServiceAccountToken: false`, no RBAC required).
-- DaemonSet container itself runs **non-privileged** (`capabilities: drop ALL, add DAC_OVERRIDE`, `readOnlyRootFilesystem: true`) — it only connects to `/var/run/nri/nri.sock` and installs the static hook binary into `/opt/overlay-nri/bin`.
-- OCI `CreateContainer` hook runs inside the container's mount namespace right before `runc` executes `pivot_root` and applies `RuntimeDefault` Seccomp, using `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` for rootdisk metadata and `openat2(RESOLVE_IN_ROOT)` for submount migration.
+```bash
+helm upgrade --install overlay-nri oci://ghcr.io/scclabs/charts/overlay-nri \
+  --version 0.1.1 \
+  --namespace kube-system
+```
+
+### 2. Enable on a Pod Container
+
+Mount an RWO PVC inside the container (e.g. `/mnt/.devbox-rootdisk`) and add Pod annotations for container `<c>` (full annotation table in [docs/usage.md](docs/usage.md)):
+
+```yaml
+metadata:
+  annotations:
+    overlay.nri.scclabs.dev/mount.devbox: /mnt/.devbox-rootdisk
+    overlay.nri.scclabs.dev/shm-size-percent.devbox: "50"
+```
+
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [docs/architecture.md](docs/architecture.md) | Two-stage NRI + OCI hook lifecycle, `.meta/base-image.json` layout, base image resolution |
+| [docs/deployment.md](docs/deployment.md) | Prerequisites, Helm installation, `values.yaml` parameters, and security model |
+| [docs/usage.md](docs/usage.md) | Pod annotation reference (`mount`, `reset`, `shm-size-percent`, `base-image`, `base-digest`) and examples |
+| [docs/development.md](docs/development.md) | Local `make` targets, CI checks, and release workflow |
+
+## License
+
+Apache License 2.0
