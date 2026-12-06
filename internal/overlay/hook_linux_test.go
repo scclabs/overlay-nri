@@ -266,3 +266,80 @@ func TestAssembleRootfsMountAndSymlinkDefense(t *testing.T) {
 		t.Fatalf("expected 0:0 char whiteout, got mode=%#o rdev=%d", whStat.Mode, whStat.Rdev)
 	}
 }
+
+func TestAdversarialSymlinkAndDeepResetDefense(t *testing.T) {
+	requireRoot(t)
+
+	t.Run("resizeShm rejects symlink escape out of rootfs", func(t *testing.T) {
+		work := filepath.Join(t.TempDir(), "work")
+		mountTmpfs(t, work)
+
+		victim := filepath.Join(work, "victim-tmpfs")
+		mountTmpfs(t, victim)
+
+		rootfs := filepath.Join(work, "rootfs")
+		if err := os.MkdirAll(filepath.Join(rootfs, "dev"), 0o755); err != nil {
+			t.Fatalf("mkdir rootfs/dev: %v", err)
+		}
+		if err := os.Symlink(victim, filepath.Join(rootfs, "dev/shm")); err != nil {
+			t.Fatalf("symlink dev/shm: %v", err)
+		}
+
+		if err := resizeShm(rootfs, 4*1024*1024); err == nil {
+			t.Fatal("expected resizeShm to reject symlinked dev/shm")
+		}
+		var st unix.Statfs_t
+		if err := unix.Statfs(victim, &st); err != nil {
+			t.Fatalf("statfs victim: %v", err)
+		}
+		if int64(st.Blocks)*int64(st.Bsize) == 4*1024*1024 {
+			t.Fatal("victim tmpfs outside rootfs was resized through symlink!")
+		}
+	})
+
+	t.Run("RunOCIHook rejects symlinked config.json and relative root.path escape", func(t *testing.T) {
+		outside := t.TempDir()
+		if err := os.WriteFile(filepath.Join(outside, "config.json"), []byte(`{"root":{"path":"rootfs"}}`), 0o644); err != nil {
+			t.Fatalf("write outside config: %v", err)
+		}
+		bundle := t.TempDir()
+		if err := os.Symlink(filepath.Join(outside, "config.json"), filepath.Join(bundle, "config.json")); err != nil {
+			t.Fatalf("symlink config.json: %v", err)
+		}
+		if _, err := resolveBundleRootfs(bundle); err == nil {
+			t.Fatal("expected symlinked config.json to be rejected")
+		}
+
+		bundle2 := t.TempDir()
+		if err := os.WriteFile(filepath.Join(bundle2, "config.json"), []byte(`{"root":{"path":"../../etc"}}`), 0o644); err != nil {
+			t.Fatalf("write escaping config: %v", err)
+		}
+		if _, err := resolveBundleRootfs(bundle2); err == nil {
+			t.Fatal("expected relative root.path escape to be rejected")
+		}
+	})
+
+	t.Run("reset handles deep directory tree without FD exhaustion", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "rootdisk")
+		mountTmpfs(t, root)
+		if _, err := PrepareRootDisk(root, "ubuntu:24.04", "sha256:aaa", false); err != nil {
+			t.Fatalf("PrepareRootDisk: %v", err)
+		}
+		cur := filepath.Join(root, UpperDir)
+		for range 80 {
+			cur = filepath.Join(cur, "d")
+		}
+		if err := os.MkdirAll(cur, 0o755); err != nil {
+			t.Fatalf("mkdir deep tree: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(cur, "leaf.txt"), []byte("x"), 0o644); err != nil {
+			t.Fatalf("write leaf: %v", err)
+		}
+		if _, err := PrepareRootDisk(root, "ubuntu:24.04", "sha256:bbb", true); err != nil {
+			t.Fatalf("PrepareRootDisk deep reset: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(root, UpperDir, "d")); !os.IsNotExist(err) {
+			t.Fatalf("expected deep upper/d to be removed, err=%v", err)
+		}
+	})
+}

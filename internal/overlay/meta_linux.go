@@ -24,7 +24,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -39,13 +41,16 @@ const (
 	xattrTrustedWhiteout    = "trusted.overlay.whiteout"
 	xattrUserWhiteout       = "user.overlay.whiteout"
 	resolveBeneathNoSymlink = unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS
+	maxOpenRecursionDepth   = 32
 )
+
+var metaTmpSeq atomic.Uint64
 
 // PrepareRootDisk validates or resets the persistent root disk directory layout
 // and base image pin strictly via openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)
 // so symlinks planted inside upper/ can never escape the root disk mount.
 func PrepareRootDisk(rootDisk, imageRef, imageDigest string, reset bool) (BaseImageMeta, error) {
-	if err := validateContainerPath(rootDisk); err != nil {
+	if err := validateRootDiskHostPath(rootDisk); err != nil {
 		return BaseImageMeta{}, fmt.Errorf("invalid rootdisk path %q: %w", rootDisk, err)
 	}
 
@@ -64,6 +69,10 @@ func prepareRootDiskAt(rootFD int, imageRef, imageDigest string, reset bool) (Ba
 		return BaseImageMeta{}, fmt.Errorf("ensure %s: %w", MetaDir, err)
 	}
 	defer func() { _ = unix.Close(metaFD) }()
+
+	if err := flockEx(metaFD); err != nil {
+		return BaseImageMeta{}, fmt.Errorf("lock %s: %w", MetaDir, err)
+	}
 
 	existing, readErr := readBaseImageMetaAt(metaFD)
 	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
@@ -159,6 +168,25 @@ func prepareRootDiskAt(rootFD int, imageRef, imageDigest string, reset bool) (Ba
 	return *existing, nil
 }
 
+// normalizeDigest extracts the canonical "<algo>:<hex>" digest from either a
+// bare digest or a "repo@<algo>:<hex>" reference.
+func normalizeDigest(s string) string {
+	s = strings.TrimSpace(s)
+	if idx := strings.LastIndex(s, "@"); idx >= 0 && idx+1 < len(s) {
+		return s[idx+1:]
+	}
+	return s
+}
+
+func flockEx(fd int) error {
+	for {
+		err := unix.Flock(fd, unix.LOCK_EX)
+		if err == nil || !errors.Is(err, unix.EINTR) {
+			return err
+		}
+	}
+}
+
 func ensureOverlayDirsAt(rootFD int) error {
 	for _, dir := range []string{UpperDir, WorkDir} {
 		fd, err := ensureRealDirAt(rootFD, dir, 0o755)
@@ -222,16 +250,26 @@ func dirIsEmptyAt(rootFD int, name string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("open %s: %w", name, err)
 	}
-	defer func() { _ = unix.Close(fd) }()
+	f := os.NewFile(uintptr(fd), name)
+	if f == nil {
+		_ = unix.Close(fd)
+		return false, errors.New("wrap directory descriptor")
+	}
+	defer func() { _ = f.Close() }()
 
-	names, err := readDirNamesAt(fd)
-	if err != nil {
+	// Read at most 1 entry for O(1) emptiness check even on huge upper/ trees.
+	names, err := f.Readdirnames(1)
+	if err != nil && !errors.Is(err, io.EOF) {
 		return false, fmt.Errorf("read %s: %w", name, err)
 	}
 	return len(names) == 0, nil
 }
 
 func removeEntryAt(parentFD int, name string) error {
+	return removeEntryAtDepth(parentFD, name, 0)
+}
+
+func removeEntryAtDepth(parentFD int, name string, depth int) error {
 	var st unix.Stat_t
 	if err := unix.Fstatat(parentFD, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		if errors.Is(err, unix.ENOENT) {
@@ -249,6 +287,15 @@ func removeEntryAt(parentFD int, name string) error {
 		}
 		return err
 	}
+	if depth >= maxOpenRecursionDepth {
+		deepErr := removeSubtreeIterative(childFD)
+		_ = unix.Close(childFD)
+		if deepErr != nil {
+			return deepErr
+		}
+		return unix.Unlinkat(parentFD, name, unix.AT_REMOVEDIR)
+	}
+
 	// Ensure 0000/0500 directories (such as kernel work/work or user-chmodded
 	// dirs in upper/) can always be traversed and unlinked even under rootless.
 	_ = unix.Fchmod(childFD, 0o700)
@@ -258,13 +305,105 @@ func removeEntryAt(parentFD int, name string) error {
 		return err
 	}
 	for _, entry := range names {
-		if err := removeEntryAt(childFD, entry); err != nil {
+		if err := removeEntryAtDepth(childFD, entry, depth+1); err != nil {
 			_ = unix.Close(childFD)
 			return err
 		}
 	}
 	_ = unix.Close(childFD)
 	return unix.Unlinkat(parentFD, name, unix.AT_REMOVEDIR)
+}
+
+// removeSubtreeIterative empties subtreeFD using O(1) open file descriptors so
+// deeply nested directories in upper/ cannot exhaust RLIMIT_NOFILE.
+func removeSubtreeIterative(subtreeFD int) error {
+	type frame struct {
+		rel      string
+		expanded bool
+	}
+	stack := []frame{{rel: ".", expanded: false}}
+	for len(stack) > 0 {
+		top := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+
+		if top.expanded {
+			if top.rel == "." {
+				continue
+			}
+			dir := path.Dir(top.rel)
+			base := path.Base(top.rel)
+			pFD := subtreeFD
+			if dir != "." {
+				var err error
+				pFD, err = openRealDirAt(subtreeFD, dir)
+				if err != nil {
+					if errors.Is(err, unix.ENOENT) {
+						continue
+					}
+					return err
+				}
+			}
+			rmErr := unix.Unlinkat(pFD, base, unix.AT_REMOVEDIR)
+			if dir != "." {
+				_ = unix.Close(pFD)
+			}
+			if rmErr != nil && !errors.Is(rmErr, unix.ENOENT) {
+				return rmErr
+			}
+			continue
+		}
+
+		curFD := subtreeFD
+		if top.rel != "." {
+			var err error
+			curFD, err = openRealDirAt(subtreeFD, top.rel)
+			if err != nil {
+				if errors.Is(err, unix.ENOENT) {
+					continue
+				}
+				return err
+			}
+		}
+		_ = unix.Fchmod(curFD, 0o700)
+		names, err := readDirNamesAt(curFD)
+		if err != nil {
+			if top.rel != "." {
+				_ = unix.Close(curFD)
+			}
+			return err
+		}
+		stack = append(stack, frame{rel: top.rel, expanded: true})
+		for _, entry := range names {
+			var st unix.Stat_t
+			if statErr := unix.Fstatat(curFD, entry, &st, unix.AT_SYMLINK_NOFOLLOW); statErr != nil {
+				if errors.Is(statErr, unix.ENOENT) {
+					continue
+				}
+				if top.rel != "." {
+					_ = unix.Close(curFD)
+				}
+				return statErr
+			}
+			if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+				if rmErr := unix.Unlinkat(curFD, entry, 0); rmErr != nil && !errors.Is(rmErr, unix.ENOENT) {
+					if top.rel != "." {
+						_ = unix.Close(curFD)
+					}
+					return rmErr
+				}
+				continue
+			}
+			childRel := entry
+			if top.rel != "." {
+				childRel = top.rel + "/" + entry
+			}
+			stack = append(stack, frame{rel: childRel, expanded: false})
+		}
+		if top.rel != "." {
+			_ = unix.Close(curFD)
+		}
+	}
+	return nil
 }
 
 func readBaseImageMetaAt(metaFD int) (*BaseImageMeta, error) {
@@ -302,9 +441,9 @@ func writeBaseImageMetaAt(metaFD int, meta BaseImageMeta) error {
 	}
 	data = append(data, '\n')
 
-	tmpName := fmt.Sprintf(".%s.%d.tmp", BaseImageFile, os.Getpid())
+	tmpName := fmt.Sprintf(".%s.%d.%d.tmp", BaseImageFile, os.Getpid(), metaTmpSeq.Add(1))
 	fd, err := unix.Openat2(metaFD, tmpName, &unix.OpenHow{
-		Flags:   unix.O_WRONLY | unix.O_CREAT | unix.O_TRUNC | unix.O_CLOEXEC,
+		Flags:   unix.O_WRONLY | unix.O_CREAT | unix.O_EXCL | unix.O_CLOEXEC,
 		Mode:    0o600,
 		Resolve: resolveBeneathNoSymlink,
 	})
@@ -312,7 +451,7 @@ func writeBaseImageMetaAt(metaFD int, meta BaseImageMeta) error {
 		return fmt.Errorf("create %s: %w", tmpName, err)
 	}
 	cleanup := func() { _ = unix.Unlinkat(metaFD, tmpName, 0) }
-	if _, err := unix.Write(fd, data); err != nil {
+	if err := writeAllFD(fd, data); err != nil {
 		_ = unix.Close(fd)
 		cleanup()
 		return fmt.Errorf("write %s: %w", tmpName, err)
@@ -336,54 +475,111 @@ func writeBaseImageMetaAt(metaFD int, meta BaseImageMeta) error {
 	return nil
 }
 
-// migrateUpperXattrsAt walks upper/ without following symlinks and converts
-// trusted.overlay.opaque / trusted.overlay.whiteout to user.overlay.*.
-func migrateUpperXattrsAt(dirFD int) error {
-	names, err := readDirNamesAt(dirFD)
-	if err != nil {
-		return err
-	}
-	for _, name := range names {
-		var st unix.Stat_t
-		if err := unix.Fstatat(dirFD, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-			if errors.Is(err, unix.ENOENT) {
-				continue
-			}
+func writeAllFD(fd int, data []byte) error {
+	for len(data) > 0 {
+		n, err := unix.Write(fd, data)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
 			return err
 		}
-		switch st.Mode & unix.S_IFMT {
-		case unix.S_IFDIR:
-			childFD, err := openRealDirAt(dirFD, name)
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+		data = data[n:]
+	}
+	return nil
+}
+
+// migrateUpperXattrsAt walks upper/ without following symlinks and converts
+// trusted.overlay.opaque / trusted.overlay.whiteout to user.overlay.* using O(1) FDs.
+func migrateUpperXattrsAt(upperFD int) error {
+	queue := []string{""}
+	for len(queue) > 0 {
+		rel := queue[0]
+		queue = queue[1:]
+
+		dirFD := upperFD
+		if rel != "" {
+			var err error
+			dirFD, err = openRealDirAt(upperFD, rel)
 			if err != nil {
 				if errors.Is(err, unix.ENOENT) {
 					continue
 				}
 				return err
 			}
-			err = promoteXattrFD(childFD, xattrTrustedOpaque, xattrUserOpaque)
-			if err == nil {
-				err = migrateUpperXattrsAt(childFD)
+		}
+
+		names, err := readDirNamesAt(dirFD)
+		if err != nil {
+			if rel != "" {
+				_ = unix.Close(dirFD)
 			}
-			_ = unix.Close(childFD)
-			if err != nil {
+			return err
+		}
+
+		for _, name := range names {
+			var st unix.Stat_t
+			if err := unix.Fstatat(dirFD, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+				if errors.Is(err, unix.ENOENT) {
+					continue
+				}
+				if rel != "" {
+					_ = unix.Close(dirFD)
+				}
 				return err
 			}
-		case unix.S_IFREG:
-			if st.Size != 0 {
-				continue
+			switch st.Mode & unix.S_IFMT {
+			case unix.S_IFDIR:
+				childFD, err := openRealDirAt(dirFD, name)
+				if err != nil {
+					if errors.Is(err, unix.ENOENT) {
+						continue
+					}
+					if rel != "" {
+						_ = unix.Close(dirFD)
+					}
+					return err
+				}
+				err = promoteXattrFD(childFD, xattrTrustedOpaque, xattrUserOpaque)
+				_ = unix.Close(childFD)
+				if err != nil {
+					if rel != "" {
+						_ = unix.Close(dirFD)
+					}
+					return err
+				}
+				childRel := name
+				if rel != "" {
+					childRel = rel + "/" + name
+				}
+				queue = append(queue, childRel)
+			case unix.S_IFREG:
+				if st.Size != 0 {
+					continue
+				}
+				fileFD, err := unix.Openat2(dirFD, name, &unix.OpenHow{
+					Flags:   unix.O_RDONLY | unix.O_NONBLOCK | unix.O_CLOEXEC,
+					Resolve: resolveBeneathNoSymlink,
+				})
+				if err != nil {
+					continue
+				}
+				err = promoteXattrFD(fileFD, xattrTrustedWhiteout, xattrUserWhiteout)
+				_ = unix.Close(fileFD)
+				if err != nil {
+					if rel != "" {
+						_ = unix.Close(dirFD)
+					}
+					return err
+				}
 			}
-			fileFD, err := unix.Openat2(dirFD, name, &unix.OpenHow{
-				Flags:   unix.O_RDONLY | unix.O_NONBLOCK | unix.O_CLOEXEC,
-				Resolve: resolveBeneathNoSymlink,
-			})
-			if err != nil {
-				continue
-			}
-			err = promoteXattrFD(fileFD, xattrTrustedWhiteout, xattrUserWhiteout)
-			_ = unix.Close(fileFD)
-			if err != nil {
-				return err
-			}
+		}
+
+		if rel != "" {
+			_ = unix.Close(dirFD)
 		}
 	}
 	return nil

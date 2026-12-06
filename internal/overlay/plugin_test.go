@@ -17,6 +17,7 @@ limitations under the License.
 package overlay
 
 import (
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -230,4 +231,219 @@ func TestPluginCreateContainer(t *testing.T) {
 			t.Fatal("expected error when volume mount is missing")
 		}
 	})
+}
+
+func TestAdversarialAnnotationAndMountValidation(t *testing.T) {
+	p := &Plugin{HookPath: DefaultHookPath}
+
+	badMountPaths := []string{
+		"", "/", "relative/path", "/a/../b", "/a/./b", "/a//b", "/a,b", `/a\b`, "/a:b",
+		"/mnt/root\n--privileged", "/mnt/root\x00", "/mnt/root\r", "/mnt/root\r/sub",
+		"/proc", "/proc/self", "/sys", "/sys/fs/cgroup", "/dev", "/dev/shm",
+		"/etc/hosts", "/etc/resolv.conf", "/etc/hostname",
+		strings.Repeat("/a", 2100),
+	}
+	for _, bad := range badMountPaths {
+		if _, err := ParseContainerConfig(map[string]string{
+			AnnotationMountPrefix + "devbox": bad,
+		}, "devbox"); err == nil {
+			t.Fatalf("ParseContainerConfig accepted malicious mount %q", bad)
+		}
+	}
+
+	badBaseImages := []string{
+		"ubuntu:24.04\n--reset",
+		"ubuntu:24.04\x00evil",
+		"ubuntu 24.04",
+		strings.Repeat("a", 600),
+	}
+	for _, bad := range badBaseImages {
+		if _, err := ParseContainerConfig(map[string]string{
+			AnnotationMountPrefix + "devbox":     "/mnt/root",
+			AnnotationBaseImagePrefix + "devbox": bad,
+		}, "devbox"); err == nil {
+			t.Fatalf("ParseContainerConfig accepted malicious base-image %q", bad)
+		}
+	}
+
+	badDigests := []string{
+		"notadigest",
+		"sha256:",
+		":abc",
+		"sha256:../etc/passwd",
+		"sha256:abc,userxattr",
+		"sha256:abc\n--reset",
+		"sha256:abc\x00",
+		"SHA256:abc",
+		strings.Repeat("a", 600),
+	}
+	for _, bad := range badDigests {
+		if _, err := ParseContainerConfig(map[string]string{
+			AnnotationMountPrefix + "devbox":      "/mnt/root",
+			AnnotationBaseDigestPrefix + "devbox": bad,
+		}, "devbox"); err == nil {
+			t.Fatalf("ParseContainerConfig accepted malicious base-digest %q", bad)
+		}
+	}
+
+	badHostSources := []string{
+		"", "/", "relative/disk", "/var/lib/kubelet/../etc",
+		"/var/lib/kubelet/pods/u1/disk,upperdir=/etc",
+		`/var/lib/kubelet/pods/u1/disk\escape`,
+		"/var/lib/kubelet/pods/u1/disk\n/etc",
+		"/var/lib/kubelet/pods/u1/disk\x00",
+		"/etc", "/proc", "/proc/1", "/sys", "/dev", "/var/lib/kubelet", "/var/run", "/run",
+	}
+	for _, badSrc := range badHostSources {
+		pod := &api.PodSandbox{
+			Namespace: "default",
+			Name:      "evil",
+			Annotations: map[string]string{
+				AnnotationMountPrefix + "devbox": "/mnt/.devbox-rootdisk",
+			},
+		}
+		ctr := &api.Container{
+			Name: "devbox",
+			Mounts: []*api.Mount{
+				{Destination: "/mnt/.devbox-rootdisk", Source: badSrc},
+			},
+		}
+		if _, _, err := p.CreateContainer(t.Context(), pod, ctr); err == nil {
+			t.Fatalf("CreateContainer accepted unsafe rootdisk source %q", badSrc)
+		}
+	}
+
+	t.Run("rejects read-only rootdisk mount", func(t *testing.T) {
+		pod := &api.PodSandbox{
+			Namespace:   "default",
+			Name:        "ro-disk",
+			Annotations: map[string]string{AnnotationMountPrefix + "devbox": "/mnt/.devbox-rootdisk"},
+		}
+		ctr := &api.Container{
+			Name: "devbox",
+			Mounts: []*api.Mount{
+				{
+					Destination: "/mnt/.devbox-rootdisk",
+					Source:      "/var/lib/kubelet/pods/u1/volumes/csi/pvc1/mount",
+					Options:     []string{"rbind", "ro"},
+				},
+			},
+		}
+		if _, _, err := p.CreateContainer(t.Context(), pod, ctr); err == nil {
+			t.Fatal("expected error for read-only rootdisk mount")
+		}
+	})
+
+	t.Run("rejects unsafe HookPath", func(t *testing.T) {
+		for _, badHook := range []string{"relative/hook", "/opt/../evil", "/opt/hook,bad", "/opt/hook\n"} {
+			badPlugin := &Plugin{HookPath: badHook}
+			pod := &api.PodSandbox{
+				Namespace:   "default",
+				Name:        "hook-test",
+				Annotations: map[string]string{AnnotationMountPrefix + "devbox": "/mnt/.devbox-rootdisk"},
+			}
+			ctr := &api.Container{
+				Name: "devbox",
+				Mounts: []*api.Mount{
+					{Destination: "/mnt/.devbox-rootdisk", Source: "/var/lib/kubelet/pods/u1/volumes/csi/pvc1/mount"},
+				},
+			}
+			if _, _, err := badPlugin.CreateContainer(t.Context(), pod, ctr); err == nil {
+				t.Fatalf("expected error for unsafe HookPath %q", badHook)
+			}
+		}
+	})
+
+	t.Run("rejects control chars in CRI image metadata", func(t *testing.T) {
+		pod := &api.PodSandbox{
+			Namespace:   "default",
+			Name:        "img-ctrl",
+			Annotations: map[string]string{AnnotationMountPrefix + "devbox": "/mnt/.devbox-rootdisk"},
+		}
+		ctr := &api.Container{
+			Name:        "devbox",
+			Annotations: map[string]string{"io.kubernetes.cri.image-name": "ubuntu:24.04\n--evil"},
+			Mounts: []*api.Mount{
+				{Destination: "/mnt/.devbox-rootdisk", Source: "/var/lib/kubelet/pods/u1/volumes/csi/pvc1/mount"},
+			},
+		}
+		if _, _, err := p.CreateContainer(t.Context(), pod, ctr); err == nil {
+			t.Fatal("expected error for control characters in CRI image metadata")
+		}
+	})
+
+	t.Run("computeShmBytes does not overflow on MaxInt64", func(t *testing.T) {
+		ctr := &api.Container{
+			Linux: &api.LinuxContainer{
+				Resources: &api.LinuxResources{
+					Memory: &api.LinuxMemory{Limit: api.Int64(math.MaxInt64)},
+				},
+			},
+		}
+		got := computeShmBytes(50, ctr)
+		if got <= 0 {
+			t.Fatalf("computeShmBytes overflowed: got %d", got)
+		}
+	})
+}
+
+func TestDirectChildMountsFromReaderConsistency(t *testing.T) {
+	rootfs := "/run/containerd/io.containerd.runtime.v2.task/k8s.io/abc/rootfs"
+	sample := `
+22 1 0:21 / /run rw,nosuid - tmpfs tmpfs rw
+50 22 0:40 / ` + rootfs + ` rw - overlay overlay rw
+51 50 0:41 / ` + rootfs + `/stale rw - tmpfs tmpfs rw
+100 22 0:50 / ` + rootfs + ` rw - overlay overlay rw
+101 100 0:51 / ` + rootfs + `/proc rw - proc proc rw
+102 101 0:52 / ` + rootfs + `/proc/driver/nvidia ro - bind bind ro
+103 100 0:53 / ` + rootfs + `/mnt/with\040space rw - tmpfs tmpfs rw
+104 100 8:1 /etc/hosts ` + rootfs + `/etc/hosts rw - ext4 /dev/sda1 rw
+200 22 0:60 / /var/lib/kubelet/pods/other/mount rw - tmpfs tmpfs rw
+`
+	entries, err := ParseMountInfo(strings.NewReader(sample))
+	if err != nil {
+		t.Fatalf("ParseMountInfo: %v", err)
+	}
+	wantID, wantChildren, err := DirectChildMounts(entries, rootfs)
+	if err != nil {
+		t.Fatalf("DirectChildMounts: %v", err)
+	}
+	gotID, gotChildren, err := DirectChildMountsFromReader(strings.NewReader(sample), rootfs)
+	if err != nil {
+		t.Fatalf("DirectChildMountsFromReader: %v", err)
+	}
+	if gotID != wantID || !slices.Equal(gotChildren, wantChildren) {
+		t.Fatalf("mismatch:\ngot=(%d, %+v)\nwant=(%d, %+v)", gotID, gotChildren, wantID, wantChildren)
+	}
+
+	// Reject NUL byte escapes and overflowing mount IDs.
+	badSamples := []string{
+		"100 22 0:50 / " + rootfs + `\000evil rw - tmpfs tmpfs rw`,
+		"9999999999999999999999999999 22 0:50 / " + rootfs + " rw - tmpfs tmpfs rw",
+	}
+	for _, bad := range badSamples {
+		if _, err := ParseMountInfo(strings.NewReader(bad)); err == nil {
+			t.Fatalf("ParseMountInfo accepted malformed line %q", bad)
+		}
+		if _, _, err := DirectChildMountsFromReader(strings.NewReader(bad), rootfs); err == nil {
+			t.Fatalf("DirectChildMountsFromReader accepted malformed line %q", bad)
+		}
+	}
+}
+
+func TestCreateContainerScale10kChurn(t *testing.T) {
+	p := &Plugin{HookPath: DefaultHookPath}
+	for i := range 10000 {
+		pod, ctr := makeBenchPodAndContainer(i%10 == 0, i)
+		adj, upd, err := p.CreateContainer(t.Context(), pod, ctr)
+		if err != nil {
+			t.Fatalf("CreateContainer(%d): %v", i, err)
+		}
+		if i%10 == 0 && adj == nil {
+			t.Fatalf("CreateContainer(%d): expected adjustment for opted-in container", i)
+		}
+		if i%10 != 0 && (adj != nil || upd != nil) {
+			t.Fatalf("CreateContainer(%d): expected nil for non-opted-in container", i)
+		}
+	}
 }

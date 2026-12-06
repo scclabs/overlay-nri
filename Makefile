@@ -2,7 +2,7 @@ IMG ?= ghcr.io/scclabs/overlay-nri:latest
 GOARCH ?= amd64
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 
-.PHONY: test vet build docker-build docker-push helm-lint
+.PHONY: test vet lint build docker-build docker-push helm-lint
 
 test:
 	go test -race ./...
@@ -10,6 +10,11 @@ test:
 vet:
 	go vet ./...
 	GOOS=linux GOARCH=$(GOARCH) go vet ./...
+
+lint: vet
+	@if command -v golangci-lint >/dev/null 2>&1; then \
+		golangci-lint run ./... && GOOS=linux GOARCH=$(GOARCH) golangci-lint run ./...; \
+	fi
 
 build:
 	CGO_ENABLED=0 GOOS=linux GOARCH=$(GOARCH) \

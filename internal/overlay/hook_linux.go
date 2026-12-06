@@ -31,8 +31,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const shmKeptFlags = unix.MS_RDONLY | unix.MS_NOSUID | unix.MS_NODEV | unix.MS_NOEXEC |
-	unix.MS_SYNCHRONOUS | unix.MS_MANDLOCK | unix.MS_NOATIME | unix.MS_NODIRATIME | unix.MS_RELATIME
+const (
+	shmKeptFlags = unix.MS_RDONLY | unix.MS_NOSUID | unix.MS_NODEV | unix.MS_NOEXEC |
+		unix.MS_SYNCHRONOUS | unix.MS_MANDLOCK | unix.MS_NOATIME | unix.MS_NODIRATIME | unix.MS_RELATIME
+	resolveInRootSafe = unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_MAGICLINKS
+	maxBundleConfig   = 16 << 20
+)
 
 // ociHookState is the subset of OCI Runtime Spec State JSON sent on stdin.
 type ociHookState struct {
@@ -53,32 +57,61 @@ func RunOCIHook(stdin io.Reader, opts HookOptions) error {
 	if err := json.NewDecoder(io.LimitReader(stdin, 1<<20)).Decode(&state); err != nil {
 		return fmt.Errorf("decode OCI hook state from stdin: %w", err)
 	}
-	if state.Bundle == "" {
-		return errors.New("OCI hook state has empty bundle path")
+	bundle := cleanAbsPath(strings.TrimSpace(state.Bundle))
+	if err := validateHostPath(bundle); err != nil {
+		return fmt.Errorf("invalid OCI hook bundle path %q: %w", state.Bundle, err)
 	}
-	rootfs, err := resolveBundleRootfs(state.Bundle)
+	rootfs, err := resolveBundleRootfs(bundle)
 	if err != nil {
 		return err
 	}
-	return AssembleRootfs(state.Bundle, rootfs, opts)
+	return AssembleRootfs(bundle, rootfs, opts)
 }
 
 func resolveBundleRootfs(bundle string) (string, error) {
-	raw, err := os.ReadFile(filepath.Join(bundle, "config.json"))
+	bundleFD, err := unix.Open(bundle, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return "", fmt.Errorf("open bundle dir %s: %w", bundle, err)
+	}
+	defer func() { _ = unix.Close(bundleFD) }()
+
+	cfgFD, err := unix.Openat2(bundleFD, "config.json", &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_CLOEXEC,
+		Resolve: resolveBeneathNoSymlink,
+	})
+	if err != nil {
+		return "", fmt.Errorf("open bundle config.json: %w", err)
+	}
+	cfgFile := os.NewFile(uintptr(cfgFD), "config.json")
+	raw, err := io.ReadAll(io.LimitReader(cfgFile, maxBundleConfig))
+	_ = cfgFile.Close()
 	if err != nil {
 		return "", fmt.Errorf("read bundle config.json: %w", err)
 	}
+
 	var cfg ociConfig
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return "", fmt.Errorf("parse bundle config.json: %w", err)
 	}
-	if cfg.Root.Path == "" {
-		return "", errors.New("bundle config.json has empty root.path")
+	rootPath := strings.TrimSpace(cfg.Root.Path)
+	if rootPath == "" || hasControlChars(rootPath) {
+		return "", errors.New("bundle config.json has invalid root.path")
 	}
-	if filepath.IsAbs(cfg.Root.Path) {
-		return filepath.Clean(cfg.Root.Path), nil
+
+	var rootfs string
+	if filepath.IsAbs(rootPath) {
+		rootfs = filepath.Clean(rootPath)
+	} else {
+		cleanRel := path.Clean(rootPath)
+		if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, "../") {
+			return "", fmt.Errorf("bundle config.json root.path escapes bundle: %q", cfg.Root.Path)
+		}
+		rootfs = filepath.Join(bundle, cleanRel)
 	}
-	return filepath.Join(bundle, cfg.Root.Path), nil
+	if err := validateHostPath(rootfs); err != nil {
+		return "", fmt.Errorf("invalid resolved rootfs path %q: %w", rootfs, err)
+	}
+	return rootfs, nil
 }
 
 // AssembleRootfs pins/resets the persistent rootdisk, optionally resizes /dev/shm,
@@ -87,12 +120,21 @@ func resolveBundleRootfs(bundle string) (string, error) {
 // into the merged root, and stacks the merged root onto rootfs for runc's
 // subsequent pivot_root.
 func AssembleRootfs(bundle, rootfs string, opts HookOptions) error {
+	bundle = cleanAbsPath(bundle)
+	rootfs = cleanAbsPath(rootfs)
+	if err := validateHostPath(bundle); err != nil {
+		return fmt.Errorf("invalid bundle path %q: %w", bundle, err)
+	}
+	if err := validateHostPath(rootfs); err != nil {
+		return fmt.Errorf("invalid rootfs path %q: %w", rootfs, err)
+	}
+
 	if _, err := PrepareRootDisk(opts.RootDisk, opts.ImageRef, opts.ImageDigest, opts.Reset); err != nil {
 		return err
 	}
 
 	if opts.ShmBytes > 0 {
-		if err := resizeShm(filepath.Join(rootfs, "dev/shm"), opts.ShmBytes); err != nil {
+		if err := resizeShm(rootfs, opts.ShmBytes); err != nil {
 			// Non-fatal: keep kubelet's default /dev/shm size if remount is unsupported.
 			_, _ = fmt.Fprintf(os.Stderr, "overlay-nri: warning: resize /dev/shm failed: %v\n", err)
 		}
@@ -109,39 +151,62 @@ func AssembleRootfs(bundle, rootfs string, opts HookOptions) error {
 	if err != nil {
 		return fmt.Errorf("open /proc/self/mountinfo: %w", err)
 	}
-	entries, parseErr := ParseMountInfo(f)
+	_, children, parseErr := DirectChildMountsFromReader(f, rootfs)
 	_ = f.Close()
 	if parseErr != nil {
 		return parseErr
 	}
-	_, children, err := DirectChildMounts(entries, rootfs)
+
+	bundleFD, err := unix.Open(bundle, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return err
+		return fmt.Errorf("open bundle dir %s: %w", bundle, err)
+	}
+	stageFD, err := ensureRealDirAt(bundleFD, ".overlay-nri-stage", 0o700)
+	if err != nil {
+		_ = unix.Close(bundleFD)
+		return fmt.Errorf("create stage dir: %w", err)
+	}
+	mountErr := unix.Mount("tmpfs", fmt.Sprintf("/proc/self/fd/%d", stageFD), "tmpfs",
+		unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, "size=16m")
+	_ = unix.Close(stageFD)
+	if mountErr != nil {
+		_ = unix.Close(bundleFD)
+		return fmt.Errorf("mount stage tmpfs: %w", mountErr)
 	}
 
 	stage := filepath.Join(bundle, ".overlay-nri-stage")
-	if err := os.MkdirAll(stage, 0o700); err != nil {
-		return fmt.Errorf("create stage dir: %w", err)
-	}
-	if err := unix.Mount("tmpfs", stage, "tmpfs", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, "size=16m"); err != nil {
-		return fmt.Errorf("mount stage tmpfs: %w", err)
-	}
 	defer func() {
 		_ = unix.Unmount(stage, unix.MNT_DETACH)
 		_ = os.Remove(stage)
 	}()
-	if err := unix.Mount("", stage, "", unix.MS_PRIVATE, ""); err != nil {
+
+	// Re-open the newly mounted tmpfs root strictly beneath bundleFD without following symlinks.
+	stageMountFD, err := openRealDirAt(bundleFD, ".overlay-nri-stage")
+	_ = unix.Close(bundleFD)
+	if err != nil {
+		return fmt.Errorf("reopen stage dir: %w", err)
+	}
+	if err := unix.Mount("", fmt.Sprintf("/proc/self/fd/%d", stageMountFD), "", unix.MS_PRIVATE, ""); err != nil {
+		_ = unix.Close(stageMountFD)
 		return fmt.Errorf("make stage private: %w", err)
 	}
 
+	if lowerFD, err := ensureRealDirAt(stageMountFD, "lower", 0o755); err != nil {
+		_ = unix.Close(stageMountFD)
+		return fmt.Errorf("create lower dir: %w", err)
+	} else {
+		_ = unix.Close(lowerFD)
+	}
+	if mergedFDInit, err := ensureRealDirAt(stageMountFD, "merged", 0o755); err != nil {
+		_ = unix.Close(stageMountFD)
+		return fmt.Errorf("create merged dir: %w", err)
+	} else {
+		_ = unix.Close(mergedFDInit)
+	}
+	_ = unix.Close(stageMountFD)
+
 	lower := filepath.Join(stage, "lower")
 	merged := filepath.Join(stage, "merged")
-	if err := os.Mkdir(lower, 0o755); err != nil {
-		return fmt.Errorf("create lower dir: %w", err)
-	}
-	if err := os.Mkdir(merged, 0o755); err != nil {
-		return fmt.Errorf("create merged dir: %w", err)
-	}
 
 	// Non-recursive MS_BIND captures only the pristine container base image,
 	// excluding /proc, /dev, /sys, /etc/hosts and GPU driver submounts.
@@ -164,7 +229,7 @@ func AssembleRootfs(bundle, rootfs string, opts HookOptions) error {
 		return fmt.Errorf("mount overlayfs: %w", err)
 	}
 
-	mergedFD, err := unix.Open(merged, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	mergedFD, err := unix.Open(merged, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return fmt.Errorf("open merged root: %w", err)
 	}
@@ -200,10 +265,10 @@ func AssembleRootfs(bundle, rootfs string, opts HookOptions) error {
 }
 
 // ensureMountTargetAt opens (creating if absent) the mountpoint at rel strictly
-// inside mergedFD. Parent path resolution uses RESOLVE_IN_ROOT so legitimate
-// container symlinks (such as Ubuntu usrmerge /lib -> usr/lib and /var/run -> /run)
-// work while making escape from mergedFD mathematically impossible. Any symlink
-// or mismatched node at the final segment itself is unlinked and replaced.
+// inside mergedFD. Parent path resolution uses RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS
+// so legitimate container symlinks (such as Ubuntu usrmerge /lib -> usr/lib and
+// /var/run -> /run) work while making escape from mergedFD mathematically impossible.
+// Any symlink or mismatched node at the final segment itself is unlinked and replaced.
 func ensureMountTargetAt(mergedFD int, rel string, isDir bool) (int, error) {
 	cleanRel := strings.TrimPrefix(path.Clean("/"+rel), "/")
 	if cleanRel == "" || cleanRel == "." {
@@ -214,14 +279,10 @@ func ensureMountTargetAt(mergedFD int, rel string, isDir bool) (int, error) {
 	// with matching dir/non-dir kind and is not a symlink — avoids copy-up bloat.
 	if fd, err := unix.Openat2(mergedFD, cleanRel, &unix.OpenHow{
 		Flags:   unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC,
-		Resolve: unix.RESOLVE_IN_ROOT,
+		Resolve: resolveInRootSafe,
 	}); err == nil {
-		var st unix.Stat_t
-		if fstatErr := unix.Fstat(fd, &st); fstatErr == nil {
-			ft := st.Mode & unix.S_IFMT
-			if ft != unix.S_IFLNK && (ft == unix.S_IFDIR) == isDir {
-				return fd, nil
-			}
+		if matchesMountKind(fd, isDir) {
+			return fd, nil
 		}
 		_ = unix.Close(fd)
 	}
@@ -262,31 +323,48 @@ func ensureMountTargetAt(mergedFD int, rel string, isDir bool) (int, error) {
 		}
 	}
 
-	return unix.Openat2(parentFD, base, &unix.OpenHow{
+	fd, err := unix.Openat2(parentFD, base, &unix.OpenHow{
 		Flags:   unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC,
 		Resolve: resolveBeneathNoSymlink,
 	})
+	if err != nil {
+		return -1, err
+	}
+	if !matchesMountKind(fd, isDir) {
+		_ = unix.Close(fd)
+		return -1, fmt.Errorf("mount target %s changed kind concurrently", cleanRel)
+	}
+	return fd, nil
+}
+
+func matchesMountKind(fd int, isDir bool) bool {
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return false
+	}
+	ft := st.Mode & unix.S_IFMT
+	return ft != unix.S_IFLNK && (ft == unix.S_IFDIR) == isDir
 }
 
 // ensureDirInRoot opens or creates dirRel strictly inside rootFD using
-// RESOLVE_IN_ROOT so symlinks never escape rootFD.
+// RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS so symlinks never escape rootFD.
 func ensureDirInRoot(rootFD int, dirRel string) (int, error) {
 	if dirRel == "" || dirRel == "." || dirRel == "/" {
 		return unix.Openat2(rootFD, ".", &unix.OpenHow{
 			Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
-			Resolve: unix.RESOLVE_IN_ROOT,
+			Resolve: resolveInRootSafe,
 		})
 	}
 	if fd, err := unix.Openat2(rootFD, dirRel, &unix.OpenHow{
 		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
-		Resolve: unix.RESOLVE_IN_ROOT,
+		Resolve: resolveInRootSafe,
 	}); err == nil {
 		return fd, nil
 	}
 
 	curFD, err := unix.Openat2(rootFD, ".", &unix.OpenHow{
 		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
-		Resolve: unix.RESOLVE_IN_ROOT,
+		Resolve: resolveInRootSafe,
 	})
 	if err != nil {
 		return -1, err
@@ -304,7 +382,7 @@ func ensureDirInRoot(rootFD int, dirRel string) (int, error) {
 		}
 		nextFD, openErr := unix.Openat2(rootFD, built, &unix.OpenHow{
 			Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
-			Resolve: unix.RESOLVE_IN_ROOT,
+			Resolve: resolveInRootSafe,
 		})
 		if openErr == nil {
 			_ = unix.Close(curFD)
@@ -326,7 +404,7 @@ func ensureDirInRoot(rootFD int, dirRel string) (int, error) {
 		}
 		nextFD, openErr = unix.Openat2(rootFD, built, &unix.OpenHow{
 			Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
-			Resolve: unix.RESOLVE_IN_ROOT,
+			Resolve: resolveInRootSafe,
 		})
 		if openErr != nil {
 			_ = unix.Close(curFD)
@@ -338,10 +416,27 @@ func ensureDirInRoot(rootFD int, dirRel string) (int, error) {
 	return curFD, nil
 }
 
-func resizeShm(shmPath string, targetBytes int64) error {
+// resizeShm opens dev/shm strictly beneath rootfs without following symlinks so a
+// malicious symlink in a container image can never redirect a tmpfs remount.
+func resizeShm(rootfs string, targetBytes int64) error {
+	rootfsFD, err := unix.Open(rootfs, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("open rootfs %s: %w", rootfs, err)
+	}
+	defer func() { _ = unix.Close(rootfsFD) }()
+
+	shmFD, err := unix.Openat2(rootfsFD, "dev/shm", &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC,
+		Resolve: resolveBeneathNoSymlink | unix.RESOLVE_NO_MAGICLINKS,
+	})
+	if err != nil {
+		return fmt.Errorf("open dev/shm: %w", err)
+	}
+	defer func() { _ = unix.Close(shmFD) }()
+
 	var st unix.Statfs_t
-	if err := unix.Statfs(shmPath, &st); err != nil {
-		return fmt.Errorf("statfs %s: %w", shmPath, err)
+	if err := unix.Fstatfs(shmFD, &st); err != nil {
+		return fmt.Errorf("fstatfs dev/shm: %w", err)
 	}
 	if st.Type != unix.TMPFS_MAGIC {
 		return nil
@@ -351,8 +446,9 @@ func resizeShm(shmPath string, targetBytes int64) error {
 		return nil
 	}
 	flags := uintptr(st.Flags)&shmKeptFlags | unix.MS_REMOUNT
-	if err := unix.Mount("", shmPath, "", flags, fmt.Sprintf("size=%d", targetBytes)); err != nil {
-		return fmt.Errorf("remount %s size=%d: %w", shmPath, targetBytes, err)
+	shmProcPath := fmt.Sprintf("/proc/self/fd/%d", shmFD)
+	if err := unix.Mount("", shmProcPath, "", flags, fmt.Sprintf("size=%d", targetBytes)); err != nil {
+		return fmt.Errorf("remount dev/shm size=%d: %w", targetBytes, err)
 	}
 	return nil
 }

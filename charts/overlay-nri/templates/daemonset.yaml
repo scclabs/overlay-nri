@@ -26,6 +26,9 @@ spec:
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
       {{- with .Values.priorityClassName }}
       priorityClassName: {{ . }}
       {{- end }}
@@ -56,12 +59,14 @@ spec:
               command: ["/overlay-nri", "--health-check", "--socket-path={{ .Values.nriSocketPath }}"]
             initialDelaySeconds: 5
             periodSeconds: 15
+            timeoutSeconds: 2
             failureThreshold: 3
           readinessProbe:
             exec:
               command: ["/overlay-nri", "--health-check", "--socket-path={{ .Values.nriSocketPath }}"]
             initialDelaySeconds: 2
             periodSeconds: 10
+            timeoutSeconds: 2
             failureThreshold: 3
           volumeMounts:
             - name: nri-socket
@@ -82,7 +87,8 @@ spec:
             path: {{ $hookDir }}
             type: DirectoryOrCreate
         - name: tmp
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 1Mi
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

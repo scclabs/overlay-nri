@@ -23,7 +23,9 @@ import (
 	"io"
 )
 
+var errLinuxRequired = errors.New("overlay-nri OCI hook requires Linux")
+
 // RunOCIHook is only supported on Linux.
 func RunOCIHook(_ io.Reader, _ HookOptions) error {
-	return errors.New("overlay-nri OCI hook requires Linux")
+	return errLinuxRequired
 }

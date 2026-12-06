@@ -4,6 +4,7 @@
 
 ```bash
 make vet         # Run go vet on host and GOOS=linux GOARCH=amd64
+make lint        # Run vet plus golangci-lint on host and GOOS=linux GOARCH=amd64
 make test        # Run unit tests with -race (Linux hosts also run kernel tests under root)
 make build       # Build static Linux binary -> bin/overlay-nri
 make helm-lint   # Run helm lint and helm template on charts/overlay-nri
