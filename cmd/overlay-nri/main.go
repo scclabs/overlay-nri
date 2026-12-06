@@ -35,6 +35,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -99,20 +100,50 @@ func run(args []string) int {
 		return runHealthCheck(socketPath, readyFile)
 	}
 	if ociHook {
-		err := overlay.RunOCIHook(os.Stdin, overlay.HookOptions{
+		if err := overlay.RunOCIHook(os.Stdin, overlay.HookOptions{
 			RootDisk:    rootDisk,
 			ImageRef:    imageRef,
 			ImageDigest: imageDigest,
 			Reset:       reset,
 			ShmBytes:    shmBytes,
-		})
-		if err != nil {
+		}); err != nil {
 			_, _ = fmt.Fprintf(os.Stderr, "overlay-nri --oci-hook: %v\n", err)
 			return 1
 		}
 		return 0
 	}
 	return runDaemon(socketPath, hookPath, readyFile, pluginName, pluginIdx)
+}
+
+func validateDaemonArgs(socketPath, hookPath, readyFile, pluginName, pluginIdx string) error {
+	if err := validateDaemonPath(socketPath); err != nil {
+		return fmt.Errorf("invalid --socket-path %q: %w", socketPath, err)
+	}
+	if hookPath != "" {
+		if err := validateDaemonPath(hookPath); err != nil {
+			return fmt.Errorf("invalid --hook-path %q: %w", hookPath, err)
+		}
+	}
+	if err := validateDaemonPath(readyFile); err != nil {
+		return fmt.Errorf("invalid --ready-file %q: %w", readyFile, err)
+	}
+	if pluginName == "" || strings.ContainsAny(pluginName, " \t\r\n/") {
+		return fmt.Errorf("invalid --plugin-name %q", pluginName)
+	}
+	if len(pluginIdx) != 2 || pluginIdx[0] < '0' || pluginIdx[0] > '9' || pluginIdx[1] < '0' || pluginIdx[1] > '9' {
+		return fmt.Errorf("invalid --plugin-idx %q: must be two digits (e.g. 10)", pluginIdx)
+	}
+	return nil
+}
+
+func validateDaemonPath(p string) error {
+	if p == "" || !filepath.IsAbs(p) || p == "/" {
+		return fmt.Errorf("must be a non-root absolute path")
+	}
+	if strings.Contains(p, "..") || strings.ContainsAny(p, "\x00\n\r") {
+		return fmt.Errorf("contains invalid path characters")
+	}
+	return nil
 }
 
 func runHealthCheck(socketPath, readyFile string) int {
@@ -134,6 +165,10 @@ func runHealthCheck(socketPath, readyFile string) int {
 
 func runDaemon(socketPath, hookPath, readyFile, pluginName, pluginIdx string) int {
 	log.SetFlags(log.LstdFlags | log.LUTC)
+	if err := validateDaemonArgs(socketPath, hookPath, readyFile, pluginName, pluginIdx); err != nil {
+		log.Printf("Invalid daemon configuration: %v", err)
+		return 2
+	}
 	if err := installSelf(hookPath); err != nil {
 		log.Printf("Failed to install hook binary to %s: %v", hookPath, err)
 		return 1
@@ -179,7 +214,7 @@ func runDaemon(socketPath, hookPath, readyFile, pluginName, pluginIdx string) in
 			continue
 		}
 
-		if err := os.WriteFile(readyFile, []byte(version+"\n"), 0o644); err != nil {
+		if err := os.WriteFile(readyFile, []byte(version+"\n"), 0o600); err != nil {
 			log.Printf("Warning: could not write readiness file %s: %v", readyFile, err)
 		}
 		log.Printf("Connected to containerd NRI socket=%s plugin=%s-%s", socketPath, pluginIdx, pluginName)

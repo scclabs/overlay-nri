@@ -7,10 +7,10 @@ Any Pod that attaches an RWO block PVC (e.g. Ceph RBD, VAST Block, or `scclabs/l
 ## Core Capabilities
 
 - **Unprivileged persistence**: Assembles a `userxattr` OverlayFS root filesystem in an OCI `CreateContainer` hook before `pivot_root` and `RuntimeDefault` Seccomp setup.
-- **Zero-port, zero-RBAC DaemonSet**: Connects only to `/var/run/nri/nri.sock` with `automountServiceAccountToken: false`, `readOnlyRootFilesystem: true`, and `DAC_OVERRIDE` only.
+- **Zero-port, zero-RBAC DaemonSet**: Connects only to `/var/run/nri/nri.sock` with `automountServiceAccountToken: false`, `enableServiceLinks: false`, `readOnlyRootFilesystem: true`, `seccompProfile: RuntimeDefault`, and `DAC_OVERRIDE` only.
 - **Fast NRI hook injection**: Performs zero disk I/O in NRI `CreateContainer` to stay well under containerd's 2s `plugin_request_timeout`.
-- **Lifecycle controls**: Supports atomic rootfs reset (`reset.<c>`), `/dev/shm` sizing (`shm-size-percent.<c>`), and base image digest pinning (`base-digest.<c>`).
-- **Hardened mount handling**: Uses `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` for `.meta/base-image.json` and `openat2(RESOLVE_IN_ROOT)` to preserve submounts.
+- **Lifecycle controls**: Supports rootfs reset (`reset.<c>`), `/dev/shm` sizing (`shm-size-percent.<c>`), and base image digest pinning (`base-digest.<c>`).
+- **Hardened mount handling**: Uses `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` for `.meta/base-image.json` and `/dev/shm`, and `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)` to preserve submounts.
 
 ## Quick Start
 

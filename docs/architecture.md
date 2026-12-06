@@ -11,8 +11,8 @@
 2. **OCI `CreateContainer` Hook (`--oci-hook`)**:
    - Invoked by `runc` inside the container's mount namespace right before `pivot_root` and `RuntimeDefault` Seccomp setup.
    - Validates/pins the rootdisk metadata directory (`.meta/base-image.json`) and clears `upper/` and `work/` when `reset.<c>: "true"`.
-   - Optionally resizes `/dev/shm` tmpfs (`shm-size-percent.<c>`).
-   - Mounts a `userxattr` OverlayFS over the container's pristine image `lowerdir`, moves direct child mounts (GPU driver mounts, Pod volumes) into the merged root via `openat2(RESOLVE_IN_ROOT)` and `MS_MOVE`, and stacks the merged root onto `rootfs`.
+   - Optionally resizes `/dev/shm` tmpfs (`shm-size-percent.<c>`) using `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`.
+   - Mounts a `userxattr` OverlayFS over the container's pristine image `lowerdir`, moves direct child mounts (GPU driver mounts, Pod volumes) into the merged root via `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)` and `MS_MOVE`, and stacks the merged root onto `rootfs`.
 
 ## Rootdisk On-Disk Layout
 
@@ -21,7 +21,7 @@
 ├── upper/                  # Persistent writable OverlayFS upperdir
 ├── work/                   # OverlayFS workdir
 └── .meta/
-    └── base-image.json     # Pinned base image ref, immutable digest, rebaseCount, xattrNamespace
+    └── base-image.json     # Pinned imageRef, imageDigest, createdAt, rebaseCount, xattrNamespace
 ```
 
 ## Base Image Resolution

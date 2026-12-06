@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -68,33 +69,53 @@ func (p *Plugin) CreateContainer(
 	if pod == nil || ctr == nil {
 		return nil, nil, nil
 	}
-	cfg, err := ParseContainerConfig(pod.GetAnnotations(), ctr.GetName())
+	cfg, ok, err := parseContainerConfig(pod.GetAnnotations(), ctr.GetName())
 	if err != nil {
 		return nil, nil, err
 	}
-	if cfg == nil {
+	if !ok {
 		return nil, nil, nil
+	}
+
+	hookBin := p.hookPath()
+	if err := validateHostPath(hookBin); err != nil {
+		return nil, nil, fmt.Errorf("overlay-nri: invalid hook path %q: %w", hookBin, err)
 	}
 
 	var rootMount *api.Mount
 	for _, m := range ctr.GetMounts() {
-		if path.Clean(m.GetDestination()) == cfg.MountPath {
+		dst := m.GetDestination()
+		if dst == cfg.MountPath || path.Clean(dst) == cfg.MountPath {
 			rootMount = m
 			break
 		}
 	}
-	if rootMount == nil || strings.TrimSpace(rootMount.GetSource()) == "" {
+	if rootMount == nil {
 		return nil, nil, fmt.Errorf(
 			"overlay-nri: pod %s/%s container %q requests mount %q, but no matching volume mount was found",
 			pod.GetNamespace(), pod.GetName(), ctr.GetName(), cfg.MountPath)
 	}
-
-	imageRef, imageDigest := resolveContainerImage(cfg, ctr)
-	hookArgs := []string{
-		p.hookPath(),
-		"--oci-hook",
-		"--rootdisk=" + rootMount.GetSource(),
+	rootSrc := strings.TrimSpace(rootMount.GetSource())
+	if err := validateRootDiskHostPath(rootSrc); err != nil {
+		return nil, nil, fmt.Errorf(
+			"overlay-nri: pod %s/%s container %q invalid rootdisk source %q: %w",
+			pod.GetNamespace(), pod.GetName(), ctr.GetName(), rootMount.GetSource(), err)
 	}
+	if slices.Contains(rootMount.GetOptions(), "ro") {
+		return nil, nil, fmt.Errorf(
+			"overlay-nri: pod %s/%s container %q mount %q is read-only; rootdisk must be writable",
+			pod.GetNamespace(), pod.GetName(), ctr.GetName(), cfg.MountPath)
+	}
+
+	imageRef, imageDigest := resolveContainerImage(&cfg, ctr)
+	if hasControlChars(imageRef) || hasControlChars(imageDigest) {
+		return nil, nil, fmt.Errorf(
+			"overlay-nri: pod %s/%s container %q image metadata contains control characters",
+			pod.GetNamespace(), pod.GetName(), ctr.GetName())
+	}
+
+	hookArgs := make([]string, 0, 7)
+	hookArgs = append(hookArgs, hookBin, "--oci-hook", "--rootdisk="+rootSrc)
 	if imageRef != "" {
 		hookArgs = append(hookArgs, "--image="+imageRef)
 	}
@@ -105,7 +126,10 @@ func (p *Plugin) CreateContainer(
 		hookArgs = append(hookArgs, "--reset")
 	}
 	if shmBytes := computeShmBytes(cfg.ShmSizePercent, ctr); shmBytes > 0 {
-		hookArgs = append(hookArgs, "--shm-bytes="+strconv.FormatInt(shmBytes, 10))
+		var buf [32]byte
+		b := append(buf[:0], "--shm-bytes="...)
+		b = strconv.AppendInt(b, shmBytes, 10)
+		hookArgs = append(hookArgs, string(b))
 	}
 
 	adjust := &api.ContainerAdjustment{}
@@ -113,14 +137,14 @@ func (p *Plugin) CreateContainer(
 	adjust.AddHooks(&api.Hooks{
 		CreateContainer: []*api.Hook{
 			{
-				Path: p.hookPath(),
+				Path: hookBin,
 				Args: hookArgs,
 			},
 		},
 	})
 
 	p.logf("Injected overlay hook pod=%s/%s container=%s rootdisk=%s reset=%t",
-		pod.GetNamespace(), pod.GetName(), ctr.GetName(), rootMount.GetSource(), cfg.Reset)
+		pod.GetNamespace(), pod.GetName(), ctr.GetName(), rootSrc, cfg.Reset)
 	return adjust, nil, nil
 }
 
@@ -178,5 +202,8 @@ func computeShmBytes(percent int, ctr *api.Container) int64 {
 	if limit <= 0 {
 		return 0
 	}
-	return limit * int64(percent) / 100 / shmPageSize * shmPageSize
+	// Overflow-safe computation for large memory limits (e.g. math.MaxInt64).
+	pct := int64(percent)
+	bytes := (limit/100)*pct + ((limit%100)*pct)/100
+	return (bytes / shmPageSize) * shmPageSize
 }
