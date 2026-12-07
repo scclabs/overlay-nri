@@ -79,20 +79,20 @@ When running the `overlay-nri` binary directly in daemon mode:
 | `--socket-path` | Path to containerd / CRI-O NRI Unix socket (default `/var/run/nri/nri.sock`) |
 | `--hook-path` | Host path where the static binary is installed for OCI hooks (default `/opt/overlay-nri/bin/overlay-nri`) |
 | `--ready-file` | Local readiness file written while connected to NRI (default `/tmp/overlay-nri.ready`) |
-| `--live-file` | Local liveness file written while the daemon process is running |
+| `--live-file` | Local liveness file refreshed while the daemon process is running (default `/tmp/overlay-nri.live`) |
 | `--plugin-name` | NRI plugin name (default `overlay-nri`) |
 | `--plugin-idx` | Two-digit NRI plugin index (default `10`) |
-| `--hook-timeout` | Timeout duration applied to injected OCI `CreateContainer` hooks (Helm default `30s`) |
-| `--inject-status-env` | Inject `OVERLAY_NRI_ACTIVE=1` into containers processed by `overlay-nri` (Helm default `true`) |
-| `--log-level` | Structured log verbosity level (`debug`, `info`, `warn`, `error`) |
-| `--log-format` | Structured log output format (`text` or `json`) |
+| `--hook-timeout` | Timeout duration applied to injected OCI `CreateContainer` hooks (default `30s`) |
+| `--inject-status-env` | Inject `OVERLAY_NRI_ACTIVE=1` into containers processed by `overlay-nri` (default `true`) |
+| `--log-level` | Structured log verbosity level (`debug`, `info`, `warn`, `error`; default `info`) |
+| `--log-format` | Structured log and `--preflight` output format (`text` or `json`; default `text`) |
 | `--allowed-rootdisk-prefixes` | Comma-separated host path prefixes allowed for rootdisk and `lower-mounts` sources (directory-boundary matched) |
 | `--allowed-namespaces` | Comma-separated allowlist of namespaces permitted to opt in |
 | `--excluded-namespaces` | Comma-separated denylist of namespaces rejected on opt-in |
-| `--metrics-addr` | HTTP listen address for Prometheus `/metrics` (disabled when empty; e.g. `0.0.0.0:9090`) |
+| `--metrics-addr` | HTTP listen address for Prometheus `/metrics`, `/healthz`, and `/readyz` (disabled when empty; e.g. `0.0.0.0:9090`) |
 | `--version` | Print binary version and exit |
 
-When `--metrics-addr` is enabled, `/metrics` exposes `overlay_nri_build_info`, `overlay_nri_connected`, `overlay_nri_reconnects_total`, `overlay_nri_create_container_total`, and `overlay_nri_create_container_duration_seconds`.
+When `--metrics-addr` is enabled, `/metrics` exposes `overlay_nri_build_info`, `overlay_nri_connected`, `overlay_nri_reconnects_total`, `overlay_nri_create_container_total`, and `overlay_nri_create_container_duration_seconds`, while `/healthz` and `/readyz` expose HTTP liveness and readiness status.
 
 ## Health Probes: `--liveness` vs `--health-check`
 
@@ -107,12 +107,13 @@ The same `overlay-nri` binary provides standalone diagnostic subcommands for nod
 
 ### Node Preflight Check (`--preflight`)
 
-Checks kernel and runtime prerequisites on a host and emits a JSON report (`ok`, `kernel`, `checks`):
+Checks kernel and runtime prerequisites on a host and prints human-readable status lines by default (or a JSON report with `ok`, `kernel`, and `checks` when `--log-format=json` is passed):
 
 ```bash
 overlay-nri --preflight \
   --socket-path=/var/run/nri/nri.sock \
-  --hook-path=/opt/overlay-nri/bin/overlay-nri
+  --hook-path=/opt/overlay-nri/bin/overlay-nri \
+  --log-format=json
 ```
 
 Checks include `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`, kernel version (`>= 5.11` for `userxattr`, noting `>= 6.3` for `hostUsers: false`), `overlay` in `/proc/filesystems`, `userxattr` OverlayFS mount probe (gracefully skipped when lacking `CAP_SYS_ADMIN`), NRI socket presence, and hook binary path/writability.
