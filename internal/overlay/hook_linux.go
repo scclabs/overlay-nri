@@ -43,11 +43,23 @@ type ociHookState struct {
 	Bundle string `json:"bundle"`
 }
 
-// ociConfig is the subset of <bundle>/config.json needed to locate rootfs.
+// ociIDMapping mirrors one entry in OCI Linux IDMappings.
+type ociIDMapping struct {
+	ContainerID uint32 `json:"containerID"`
+	HostID      uint32 `json:"hostID"`
+	Size        uint32 `json:"size"`
+}
+
+// ociConfig is the subset of <bundle>/config.json needed to locate rootfs and
+// optional user namespace UID/GID mappings.
 type ociConfig struct {
 	Root struct {
 		Path string `json:"path"`
 	} `json:"root"`
+	Linux struct {
+		UIDMappings []ociIDMapping `json:"uidMappings"`
+		GIDMappings []ociIDMapping `json:"gidMappings"`
+	} `json:"linux"`
 }
 
 // RunOCIHook executes the OCI CreateContainer hook inside the container's mount
@@ -61,17 +73,30 @@ func RunOCIHook(stdin io.Reader, opts HookOptions) error {
 	if err := validateHostPath(bundle); err != nil {
 		return fmt.Errorf("invalid OCI hook bundle path %q: %w", state.Bundle, err)
 	}
-	rootfs, err := resolveBundleRootfs(bundle)
+	rootfs, ownerUID, ownerGID, err := resolveBundleConfig(bundle)
 	if err != nil {
 		return err
 	}
-	return AssembleRootfs(bundle, rootfs, opts)
+	return assembleRootfs(bundle, rootfs, opts, ownerUID, ownerGID)
 }
 
-func resolveBundleRootfs(bundle string) (string, error) {
+func resolveMappedOwner(mappings []ociIDMapping) int {
+	for _, m := range mappings {
+		if m.ContainerID == 0 && m.HostID != 0 {
+			return int(m.HostID)
+		}
+	}
+	return -1
+}
+
+func resolveBundleOwners(cfg *ociConfig) (ownerUID, ownerGID int) {
+	return resolveMappedOwner(cfg.Linux.UIDMappings), resolveMappedOwner(cfg.Linux.GIDMappings)
+}
+
+func readBundleConfig(bundle string) (ociConfig, error) {
 	bundleFD, err := unix.Open(bundle, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return "", fmt.Errorf("open bundle dir %s: %w", bundle, err)
+		return ociConfig{}, fmt.Errorf("open bundle dir %s: %w", bundle, err)
 	}
 	defer func() { _ = unix.Close(bundleFD) }()
 
@@ -80,38 +105,51 @@ func resolveBundleRootfs(bundle string) (string, error) {
 		Resolve: resolveBeneathNoSymlink,
 	})
 	if err != nil {
-		return "", fmt.Errorf("open bundle config.json: %w", err)
+		return ociConfig{}, fmt.Errorf("open bundle config.json: %w", err)
 	}
 	cfgFile := os.NewFile(uintptr(cfgFD), "config.json")
 	raw, err := io.ReadAll(io.LimitReader(cfgFile, maxBundleConfig))
 	_ = cfgFile.Close()
 	if err != nil {
-		return "", fmt.Errorf("read bundle config.json: %w", err)
+		return ociConfig{}, fmt.Errorf("read bundle config.json: %w", err)
 	}
 
 	var cfg ociConfig
 	if err := json.Unmarshal(raw, &cfg); err != nil {
-		return "", fmt.Errorf("parse bundle config.json: %w", err)
+		return ociConfig{}, fmt.Errorf("parse bundle config.json: %w", err)
+	}
+	return cfg, nil
+}
+
+func resolveBundleConfig(bundle string) (rootfs string, ownerUID, ownerGID int, err error) {
+	cfg, err := readBundleConfig(bundle)
+	if err != nil {
+		return "", -1, -1, err
 	}
 	rootPath := strings.TrimSpace(cfg.Root.Path)
 	if rootPath == "" || hasControlChars(rootPath) {
-		return "", errors.New("bundle config.json has invalid root.path")
+		return "", -1, -1, errors.New("bundle config.json has invalid root.path")
 	}
 
-	var rootfs string
 	if filepath.IsAbs(rootPath) {
 		rootfs = filepath.Clean(rootPath)
 	} else {
 		cleanRel := path.Clean(rootPath)
 		if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, "../") {
-			return "", fmt.Errorf("bundle config.json root.path escapes bundle: %q", cfg.Root.Path)
+			return "", -1, -1, fmt.Errorf("bundle config.json root.path escapes bundle: %q", cfg.Root.Path)
 		}
 		rootfs = filepath.Join(bundle, cleanRel)
 	}
 	if err := validateHostPath(rootfs); err != nil {
-		return "", fmt.Errorf("invalid resolved rootfs path %q: %w", rootfs, err)
+		return "", -1, -1, fmt.Errorf("invalid resolved rootfs path %q: %w", rootfs, err)
 	}
-	return rootfs, nil
+	ownerUID, ownerGID = resolveBundleOwners(&cfg)
+	return rootfs, ownerUID, ownerGID, nil
+}
+
+func resolveBundleRootfs(bundle string) (string, error) {
+	rootfs, _, _, err := resolveBundleConfig(bundle)
+	return rootfs, err
 }
 
 // AssembleRootfs pins/resets the persistent rootdisk, optionally resizes /dev/shm,
@@ -121,16 +159,54 @@ func resolveBundleRootfs(bundle string) (string, error) {
 // subsequent pivot_root.
 func AssembleRootfs(bundle, rootfs string, opts HookOptions) error {
 	bundle = cleanAbsPath(bundle)
-	rootfs = cleanAbsPath(rootfs)
 	if err := validateHostPath(bundle); err != nil {
 		return fmt.Errorf("invalid bundle path %q: %w", bundle, err)
 	}
+	ownerUID, ownerGID := -1, -1
+	if cfg, err := readBundleConfig(bundle); err == nil {
+		ownerUID, ownerGID = resolveBundleOwners(&cfg)
+	} else if !errors.Is(err, unix.ENOENT) && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return assembleRootfs(bundle, rootfs, opts, ownerUID, ownerGID)
+}
+
+func assembleRootfs(bundle, rootfs string, opts HookOptions, ownerUID, ownerGID int) error {
+	rootfs = cleanAbsPath(rootfs)
 	if err := validateHostPath(rootfs); err != nil {
 		return fmt.Errorf("invalid rootfs path %q: %w", rootfs, err)
 	}
 
-	if _, err := PrepareRootDisk(opts.RootDisk, opts.ImageRef, opts.ImageDigest, opts.Reset); err != nil {
+	lowerDirs := make([]string, 0, len(opts.LowerDirs))
+	for i, d := range opts.LowerDirs {
+		if err := validateRootDiskHostPath(d); err != nil {
+			return fmt.Errorf("invalid lowerdir[%d] %q: %w", i, d, err)
+		}
+		cleanLower := cleanAbsPath(d)
+		fd, err := unix.Open(cleanLower, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return fmt.Errorf("open lowerdir[%d] %s: %w", i, cleanLower, err)
+		}
+		_ = unix.Close(fd)
+		lowerDirs = append(lowerDirs, cleanLower)
+	}
+
+	if _, err := PrepareRootDiskWithOptions(opts.RootDisk, PrepareOptions{
+		SubDir:           opts.SubDir,
+		ImageRef:         opts.ImageRef,
+		ImageDigest:      opts.ImageDigest,
+		Reset:            opts.Reset,
+		ResetGeneration:  opts.ResetGeneration,
+		OnDigestMismatch: opts.OnDigestMismatch,
+		OwnerUID:         ownerUID,
+		OwnerGID:         ownerGID,
+	}); err != nil {
 		return err
+	}
+
+	effectiveRootDisk := cleanAbsPath(opts.RootDisk)
+	if opts.SubDir != "" {
+		effectiveRootDisk = filepath.Join(effectiveRootDisk, filepath.FromSlash(opts.SubDir))
 	}
 
 	if opts.ShmBytes > 0 {
@@ -197,6 +273,17 @@ func AssembleRootfs(bundle, rootfs string, opts HookOptions) error {
 	} else {
 		_ = unix.Close(lowerFD)
 	}
+	extraNames := make([]string, len(lowerDirs))
+	for i := range lowerDirs {
+		extraName := fmt.Sprintf("lower-extra-%d", i)
+		extraFD, err := ensureRealDirAt(stageMountFD, extraName, 0o755)
+		if err != nil {
+			_ = unix.Close(stageMountFD)
+			return fmt.Errorf("create %s dir: %w", extraName, err)
+		}
+		_ = unix.Close(extraFD)
+		extraNames[i] = extraName
+	}
 	if mergedFDInit, err := ensureRealDirAt(stageMountFD, "merged", 0o755); err != nil {
 		_ = unix.Close(stageMountFD)
 		return fmt.Errorf("create merged dir: %w", err)
@@ -208,6 +295,20 @@ func AssembleRootfs(bundle, rootfs string, opts HookOptions) error {
 	lower := filepath.Join(stage, "lower")
 	merged := filepath.Join(stage, "merged")
 
+	// Extra lower layers stack above the container base image in argument order
+	// (extra0:extra1:...:base) so upperdir copy-up remains isolated from all lowers.
+	lowerLayers := make([]string, 0, len(lowerDirs)+1)
+	for i, extraSrc := range lowerDirs {
+		extraMount := filepath.Join(stage, extraNames[i])
+		if err := unix.Mount(extraSrc, extraMount, "", unix.MS_BIND, ""); err != nil {
+			return fmt.Errorf("bind lowerdir[%d] %s: %w", i, extraSrc, err)
+		}
+		if err := unix.Mount("", extraMount, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY, ""); err != nil {
+			return fmt.Errorf("remount lowerdir[%d] read-only: %w", i, err)
+		}
+		lowerLayers = append(lowerLayers, escapeOverlayOpt(extraMount))
+	}
+
 	// Non-recursive MS_BIND captures only the pristine container base image,
 	// excluding /proc, /dev, /sys, /etc/hosts and GPU driver submounts.
 	if err := unix.Mount(rootfs, lower, "", unix.MS_BIND, ""); err != nil {
@@ -216,17 +317,22 @@ func AssembleRootfs(bundle, rootfs string, opts HookOptions) error {
 	if err := unix.Mount("", lower, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY, ""); err != nil {
 		return fmt.Errorf("remount lower read-only: %w", err)
 	}
+	lowerLayers = append(lowerLayers, escapeOverlayOpt(lower))
 
 	// userxattr uses user.overlay.* xattrs (readable without CAP_SYS_ADMIN) and
 	// requires redirect_dir=nofollow on Linux >= 5.11.
 	overlayOpts := fmt.Sprintf(
 		"lowerdir=%s,upperdir=%s,workdir=%s,metacopy=off,index=off,redirect_dir=nofollow,userxattr",
-		escapeOverlayOpt(lower),
-		escapeOverlayOpt(filepath.Join(opts.RootDisk, UpperDir)),
-		escapeOverlayOpt(filepath.Join(opts.RootDisk, WorkDir)),
+		strings.Join(lowerLayers, ":"),
+		escapeOverlayOpt(filepath.Join(effectiveRootDisk, UpperDir)),
+		escapeOverlayOpt(filepath.Join(effectiveRootDisk, WorkDir)),
 	)
+	if opts.Volatile {
+		overlayOpts += ",volatile"
+	}
+	userNS := ownerUID >= 0 || ownerGID >= 0
 	if err := unix.Mount("overlay", merged, "overlay", 0, overlayOpts); err != nil {
-		return fmt.Errorf("mount overlayfs: %w", err)
+		return classifyOverlayMountError(err, userNS)
 	}
 
 	mergedFD, err := unix.Open(merged, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
@@ -457,4 +563,23 @@ var overlayOptEscaper = strings.NewReplacer(`\`, `\\`, `,`, `\,`, `:`, `\:`)
 
 func escapeOverlayOpt(p string) string {
 	return overlayOptEscaper.Replace(p)
+}
+
+func classifyOverlayMountError(err error, userNS bool) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, unix.EINVAL), errors.Is(err, unix.EOPNOTSUPP):
+		if userNS {
+			return fmt.Errorf("mount overlayfs: %w (hint: userxattr requires Linux >= 5.11, hostUsers: false / user namespace support requires Linux >= 6.3, and the backing rootdisk filesystem must support d_type/ftype=1 and user.* xattrs; if volatile was previously used after an unclean shutdown, clear work/ via reset)", err)
+		}
+		return fmt.Errorf("mount overlayfs: %w (hint: userxattr requires Linux >= 5.11 and the backing rootdisk filesystem must support d_type/ftype=1 and user.* xattrs; if volatile was previously used after an unclean shutdown, clear work/ via reset)", err)
+	case errors.Is(err, unix.ENOSPC):
+		return fmt.Errorf("mount overlayfs: %w (rootdisk filesystem is out of disk space or inodes)", err)
+	case errors.Is(err, unix.EROFS):
+		return fmt.Errorf("mount overlayfs: %w (rootdisk filesystem is mounted read-only)", err)
+	default:
+		return fmt.Errorf("mount overlayfs: %w", err)
+	}
 }
