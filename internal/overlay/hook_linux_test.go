@@ -463,7 +463,7 @@ func TestPrepareRootDiskResetGenerationAndMismatchPolicies(t *testing.T) {
 			t.Fatalf("set trusted xattr: %v", err)
 		}
 		// Simulate pre-userxattr metadata so "allow" exercises migration too.
-		legacyMeta := `{"imageRef":"ubuntu:24.04","imageDigest":"sha256:aaa"}`
+		legacyMeta := `{"imageRef":"ubuntu:24.04","imageDigest":"sha256:aaa","resetGeneration":"gen-1"}`
 		if err := os.WriteFile(filepath.Join(root, MetaDir, BaseImageFile), []byte(legacyMeta), 0o600); err != nil {
 			t.Fatalf("write legacy meta: %v", err)
 		}
@@ -497,7 +497,7 @@ func TestPrepareRootDiskResetGenerationAndMismatchPolicies(t *testing.T) {
 		meta, err := PrepareRootDiskWithOptions(root, PrepareOptions{
 			ImageRef:         "ubuntu:24.04-v2",
 			ImageDigest:      "sha256:bbb",
-			ResetGeneration:  "gen-allow",
+			ResetGeneration:  "gen-1",
 			OnDigestMismatch: DigestMismatchAllow,
 			OwnerUID:         -1,
 			OwnerGID:         -1,
@@ -506,7 +506,7 @@ func TestPrepareRootDiskResetGenerationAndMismatchPolicies(t *testing.T) {
 			t.Fatalf("PrepareRootDiskWithOptions allow: %v", err)
 		}
 		if meta.ImageRef != "ubuntu:24.04-v2" || meta.ImageDigest != "sha256:bbb" ||
-			meta.RebaseCount != 1 || meta.ResetGeneration != "gen-allow" ||
+			meta.RebaseCount != 1 || meta.ResetGeneration != "gen-1" ||
 			meta.XattrNamespace != XattrNamespaceUser {
 			t.Fatalf("unexpected allow meta: %+v", meta)
 		}
@@ -522,7 +522,7 @@ func TestPrepareRootDiskResetGenerationAndMismatchPolicies(t *testing.T) {
 		meta, err = PrepareRootDiskWithOptions(root, PrepareOptions{
 			ImageRef:         "alpine:3.20",
 			ImageDigest:      "sha256:ccc",
-			ResetGeneration:  "gen-reset",
+			ResetGeneration:  "gen-1",
 			OnDigestMismatch: DigestMismatchReset,
 			OwnerUID:         -1,
 			OwnerGID:         -1,
@@ -531,7 +531,7 @@ func TestPrepareRootDiskResetGenerationAndMismatchPolicies(t *testing.T) {
 			t.Fatalf("PrepareRootDiskWithOptions reset: %v", err)
 		}
 		if meta.ImageRef != "alpine:3.20" || meta.ImageDigest != "sha256:ccc" ||
-			meta.RebaseCount != 2 || meta.ResetGeneration != "gen-reset" {
+			meta.RebaseCount != 2 || meta.ResetGeneration != "gen-1" {
 			t.Fatalf("unexpected reset meta: %+v", meta)
 		}
 		if _, err := os.Stat(dataFile); !os.IsNotExist(err) {
