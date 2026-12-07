@@ -781,3 +781,40 @@ func clearLegacyMetaFilesAt(metaFD int) {
 		_ = unix.Unlinkat(metaFD, f, 0)
 	}
 }
+
+func validateSubDirPath(p string) error {
+	if p == "" || strings.TrimSpace(p) == "" {
+		return fmt.Errorf("subdir must not be empty")
+	}
+	if len(p) > maxSubDirLen {
+		return fmt.Errorf("subdir exceeds maximum length %d", maxSubDirLen)
+	}
+	if hasControlChars(p) {
+		return fmt.Errorf("subdir must not contain control characters")
+	}
+	if p != strings.TrimSpace(p) {
+		return fmt.Errorf("subdir must not have leading or trailing whitespace")
+	}
+	if strings.HasPrefix(p, "/") || strings.HasSuffix(p, "/") {
+		return fmt.Errorf("subdir must be a clean relative path without leading or trailing '/'")
+	}
+	if strings.Contains(p, "//") || strings.ContainsAny(p, ",\\:") {
+		return fmt.Errorf("subdir must not contain '//', ',', '\\', or ':'")
+	}
+	for seg := range strings.SplitSeq(p, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return fmt.Errorf("subdir must not contain empty, '.' or '..' segments")
+		}
+	}
+	return nil
+}
+
+func validateDigestMismatchPolicy(policy string) error {
+	switch policy {
+	case "", DigestMismatchFail, DigestMismatchReset, DigestMismatchAllow:
+		return nil
+	default:
+		return fmt.Errorf("invalid on-digest-mismatch policy %q: must be %q, %q, or %q",
+			policy, DigestMismatchFail, DigestMismatchReset, DigestMismatchAllow)
+	}
+}
