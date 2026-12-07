@@ -1,29 +1,39 @@
-{{- $image := printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) }}
-{{- $hookDir := dir .Values.hookInstallPath }}
-{{- $nriDir := dir .Values.nriSocketPath }}
+{{- $image := printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) -}}
+{{- if .Values.image.digest -}}
+{{- $image = printf "%s@%s" .Values.image.repository .Values.image.digest -}}
+{{- end -}}
+{{- $hookDir := dir .Values.hookInstallPath -}}
+{{- $nriDir := dir .Values.nriSocketPath -}}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
   name: {{ .Release.Name }}
   namespace: {{ .Release.Namespace }}
   labels:
-    app.kubernetes.io/name: overlay-nri
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    {{- include "overlay-nri.labels" . | nindent 4 }}
 spec:
   selector:
     matchLabels:
-      app.kubernetes.io/name: overlay-nri
-      app.kubernetes.io/instance: {{ .Release.Name }}
+      {{- include "overlay-nri.selectorLabels" . | nindent 6 }}
+  {{- with .Values.updateStrategy }}
   updateStrategy:
-    type: RollingUpdate
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   template:
     metadata:
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       labels:
-        app.kubernetes.io/name: overlay-nri
-        app.kubernetes.io/instance: {{ .Release.Name }}
+        {{- include "overlay-nri.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
     spec:
+      {{- if or .Values.serviceAccount.create .Values.serviceAccount.name }}
+      serviceAccountName: {{ include "overlay-nri.serviceAccountName" . }}
+      {{- end }}
       automountServiceAccountToken: false
       enableServiceLinks: false
       securityContext:
@@ -45,6 +55,35 @@ spec:
             - --hook-path={{ .Values.hookInstallPath }}
             - --plugin-name={{ .Values.pluginName }}
             - --plugin-idx={{ .Values.pluginIdx }}
+            - --hook-timeout={{ .Values.hookTimeout }}
+            - --inject-status-env={{ .Values.injectStatusEnv }}
+            - --log-level={{ .Values.logging.level }}
+            - --log-format={{ .Values.logging.format }}
+            {{- with .Values.policy.allowedRootdiskPrefixes }}
+            - --allowed-rootdisk-prefixes={{ join "," . }}
+            {{- end }}
+            {{- with .Values.policy.allowedNamespaces }}
+            - --allowed-namespaces={{ join "," . }}
+            {{- end }}
+            {{- with .Values.policy.excludedNamespaces }}
+            - --excluded-namespaces={{ join "," . }}
+            {{- end }}
+            {{- if .Values.metrics.enabled }}
+            - --metrics-addr={{ .Values.metrics.bindAddress }}:{{ .Values.metrics.port }}
+            {{- end }}
+            {{- with .Values.extraArgs }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.extraEnv }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- if .Values.metrics.enabled }}
+          ports:
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+              protocol: TCP
+          {{- end }}
           securityContext:
             runAsUser: 0
             allowPrivilegeEscalation: false
@@ -56,14 +95,14 @@ spec:
               add: ["DAC_OVERRIDE"]
           livenessProbe:
             exec:
-              command: ["/overlay-nri", "--health-check", "--socket-path={{ .Values.nriSocketPath }}"]
+              command: ["/overlay-nri", "--liveness", "--hook-path={{ .Values.hookInstallPath }}"]
             initialDelaySeconds: 5
             periodSeconds: 15
             timeoutSeconds: 2
             failureThreshold: 3
           readinessProbe:
             exec:
-              command: ["/overlay-nri", "--health-check", "--socket-path={{ .Values.nriSocketPath }}"]
+              command: ["/overlay-nri", "--health-check", "--socket-path={{ .Values.nriSocketPath }}", "--hook-path={{ .Values.hookInstallPath }}"]
             initialDelaySeconds: 2
             periodSeconds: 10
             timeoutSeconds: 2
