@@ -1,6 +1,7 @@
 image:
   repository: ghcr.io/scclabs/overlay-nri
   tag: ""
+  digest: ""
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
@@ -14,7 +15,44 @@ hookInstallPath: /opt/overlay-nri/bin/overlay-nri
 pluginName: overlay-nri
 pluginIdx: "10"
 
+# Timeout applied to the injected OCI CreateContainer hook.
+hookTimeout: "30s"
+
+# Inject OVERLAY_NRI_ACTIVE=1 into containers handled by overlay-nri.
+injectStatusEnv: true
+
+logging:
+  level: "info"
+  format: "text"
+
+policy:
+  allowedRootdiskPrefixes: []
+  allowedNamespaces: []
+  excludedNamespaces: []
+
+metrics:
+  enabled: false
+  bindAddress: "0.0.0.0"
+  port: 9090
+  serviceMonitor:
+    enabled: false
+    interval: "30s"
+    labels: {}
+
+serviceAccount:
+  create: false
+  name: ""
+  annotations: {}
+
+updateStrategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxUnavailable: 1
+
 priorityClassName: system-node-critical
+
+podAnnotations: {}
+podLabels: {}
 
 nodeSelector: {}
 tolerations:
@@ -28,3 +66,6 @@ resources:
   limits:
     cpu: 100m
     memory: 64Mi
+
+extraArgs: []
+extraEnv: []
