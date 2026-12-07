@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/containerd/nri/pkg/api"
 )
@@ -198,4 +199,71 @@ func BenchmarkDirectChildMountsFromReader_100(b *testing.B) {
 
 func BenchmarkDirectChildMountsFromReader_1000(b *testing.B) {
 	benchmarkDirectChildMountsFromReader(b, 1000)
+}
+
+func BenchmarkCreateContainer_NonAnnotated_WithMetrics(b *testing.B) {
+	p := &Plugin{HookPath: DefaultHookPath, Metrics: NewMetrics("0.2.0")}
+	pod, ctr := makeBenchPodAndContainer(false, 0)
+	ctx := b.Context()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, _, err := p.CreateContainer(ctx, pod, ctr); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkCreateContainer_OptedIn_V2(b *testing.B) {
+	p := &Plugin{
+		HookPath:        DefaultHookPath,
+		HookTimeout:     30 * time.Second,
+		InjectStatusEnv: true,
+		Policy: Policy{
+			AllowedRootdiskPrefixes: []string{"/var/lib/kubelet/pods/"},
+			AllowedNamespaces:       []string{"default"},
+		},
+		Metrics: NewMetrics("0.2.0"),
+	}
+	pod, ctr := makeBenchPodAndContainer(true, 0)
+	delete(pod.Annotations, AnnotationShmSizePercentPrefix+"devbox")
+	pod.Annotations[AnnotationShmSizePrefix+"devbox"] = "2Gi"
+	pod.Annotations[AnnotationSubDirPrefix+"devbox"] = "ws-0"
+	pod.Annotations[AnnotationResetGenerationPrefix+"devbox"] = "gen-1"
+	pod.Annotations[AnnotationOnDigestMismatchPrefix+"devbox"] = "reset"
+	pod.Annotations[AnnotationVolatilePrefix+"devbox"] = "true"
+	pod.Annotations[AnnotationEphemeralPathsPrefix+"devbox"] = "/tmp,/var/cache"
+	pod.Annotations[AnnotationLowerMountsPrefix+"devbox"] = "/opt/sdk"
+	ctr.Mounts = append(ctr.Mounts, &api.Mount{
+		Destination: "/opt/sdk",
+		Source:      "/var/lib/kubelet/pods/u1/volumes/csi/sdk/mount",
+		Type:        "bind",
+		Options:     []string{"ro"},
+	})
+	ctx := b.Context()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, _, err := p.CreateContainer(ctx, pod, ctr); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkParseByteSize(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		sz, err := ParseByteSize("2Gi")
+		if err != nil || sz != 2<<30 {
+			b.Fatalf("got (%d, %v)", sz, err)
+		}
+	}
+}
+
+func BenchmarkMetrics_ObserveCreateContainer(b *testing.B) {
+	m := NewMetrics("0.2.0")
+	b.ReportAllocs()
+	for b.Loop() {
+		m.ObserveCreateContainer(MetricResultInjected, 250*time.Microsecond)
+	}
 }
