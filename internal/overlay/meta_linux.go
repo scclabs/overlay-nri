@@ -40,6 +40,7 @@ const (
 	xattrUserOpaque         = "user.overlay.opaque"
 	xattrTrustedWhiteout    = "trusted.overlay.whiteout"
 	xattrUserWhiteout       = "user.overlay.whiteout"
+	resetTrashPrefix        = ".reset-trash-"
 	resolveBeneathNoSymlink = unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS
 	maxOpenRecursionDepth   = 32
 )
@@ -50,21 +51,70 @@ var metaTmpSeq atomic.Uint64
 // and base image pin strictly via openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)
 // so symlinks planted inside upper/ can never escape the root disk mount.
 func PrepareRootDisk(rootDisk, imageRef, imageDigest string, reset bool) (BaseImageMeta, error) {
+	return PrepareRootDiskWithOptions(rootDisk, PrepareOptions{
+		ImageRef:    imageRef,
+		ImageDigest: imageDigest,
+		Reset:       reset,
+		OwnerUID:    -1,
+		OwnerGID:    -1,
+	})
+}
+
+// PrepareRootDiskWithOptions validates, optionally resets, or migrates the
+// persistent rootdisk (or an isolated subdirectory beneath it) strictly via
+// openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS) under an exclusive flock.
+func PrepareRootDiskWithOptions(rootDisk string, opts PrepareOptions) (BaseImageMeta, error) {
 	if err := validateRootDiskHostPath(rootDisk); err != nil {
 		return BaseImageMeta{}, fmt.Errorf("invalid rootdisk path %q: %w", rootDisk, err)
 	}
+	if err := validateDigestMismatchPolicy(opts.OnDigestMismatch); err != nil {
+		return BaseImageMeta{}, err
+	}
+	if hasControlChars(opts.ResetGeneration) {
+		return BaseImageMeta{}, fmt.Errorf("invalid reset-generation: must not contain control characters")
+	}
+	if opts.SubDir != "" {
+		if err := validateSubDirPath(opts.SubDir); err != nil {
+			return BaseImageMeta{}, fmt.Errorf("invalid subdir %q: %w", opts.SubDir, err)
+		}
+	}
 
-	rootFD, err := unix.Open(rootDisk, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	cleanRoot := cleanAbsPath(rootDisk)
+	rootFD, err := unix.Open(cleanRoot, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return BaseImageMeta{}, fmt.Errorf("open rootdisk %s: %w", rootDisk, err)
+		return BaseImageMeta{}, fmt.Errorf("open rootdisk %s: %w", cleanRoot, err)
 	}
 	defer func() { _ = unix.Close(rootFD) }()
 
-	return prepareRootDiskAt(rootFD, imageRef, imageDigest, reset)
+	targetFD, closeTarget, err := ensureTargetDirAt(rootFD, opts.SubDir)
+	if err != nil {
+		return BaseImageMeta{}, err
+	}
+	defer closeTarget()
+
+	return prepareRootDiskAt(targetFD, opts)
 }
 
-func prepareRootDiskAt(rootFD int, imageRef, imageDigest string, reset bool) (BaseImageMeta, error) {
-	metaFD, err := ensureRealDirAt(rootFD, MetaDir, 0o755)
+func ensureTargetDirAt(rootFD int, subDir string) (int, func(), error) {
+	if subDir == "" {
+		return rootFD, func() {}, nil
+	}
+	curFD := rootFD
+	for seg := range strings.SplitSeq(subDir, "/") {
+		nextFD, err := ensureRealDirAt(curFD, seg, 0o755)
+		if curFD != rootFD {
+			_ = unix.Close(curFD)
+		}
+		if err != nil {
+			return -1, func() {}, fmt.Errorf("ensure subdir %q segment %q: %w", subDir, seg, err)
+		}
+		curFD = nextFD
+	}
+	return curFD, func() { _ = unix.Close(curFD) }, nil
+}
+
+func prepareRootDiskAt(targetFD int, opts PrepareOptions) (BaseImageMeta, error) {
+	metaFD, err := ensureRealDirAt(targetFD, MetaDir, 0o755)
 	if err != nil {
 		return BaseImageMeta{}, fmt.Errorf("ensure %s: %w", MetaDir, err)
 	}
@@ -74,53 +124,46 @@ func prepareRootDiskAt(rootFD int, imageRef, imageDigest string, reset bool) (Ba
 		return BaseImageMeta{}, fmt.Errorf("lock %s: %w", MetaDir, err)
 	}
 
+	if err := sweepOrphanedMetaTmpAt(metaFD); err != nil {
+		return BaseImageMeta{}, fmt.Errorf("sweep %s temp files: %w", MetaDir, err)
+	}
+	if err := sweepOrphanedTrashAt(targetFD); err != nil {
+		return BaseImageMeta{}, fmt.Errorf("sweep orphaned reset trash: %w", err)
+	}
+
 	existing, readErr := readBaseImageMetaAt(metaFD)
 	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
 		return BaseImageMeta{}, readErr
 	}
 
-	if reset {
-		for _, dir := range []string{UpperDir, WorkDir, legacyMergedDir} {
-			if err := removeEntryAt(rootFD, dir); err != nil {
-				return BaseImageMeta{}, fmt.Errorf("reset %s: %w", dir, err)
-			}
-		}
-		if err := ensureOverlayDirsAt(rootFD); err != nil {
+	var upperEmpty bool
+	if !opts.Reset {
+		upperEmpty, err = dirIsEmptyAt(targetFD, UpperDir)
+		if err != nil {
 			return BaseImageMeta{}, err
 		}
-		rebaseCount := 1
-		if existing != nil {
-			rebaseCount = existing.RebaseCount + 1
-		}
-		meta := BaseImageMeta{
-			ImageRef:       imageRef,
-			ImageDigest:    imageDigest,
-			CreatedAt:      time.Now().UTC(),
-			RebaseCount:    rebaseCount,
-			XattrNamespace: XattrNamespaceUser,
-		}
-		if err := writeBaseImageMetaAt(metaFD, meta); err != nil {
-			return BaseImageMeta{}, err
-		}
-		clearLegacyMetaFilesAt(metaFD)
-		return meta, nil
 	}
 
-	if err := ensureOverlayDirsAt(rootFD); err != nil {
+	shouldReset := opts.Reset ||
+		(opts.ResetGeneration != "" && !upperEmpty && (existing == nil || existing.ResetGeneration != opts.ResetGeneration))
+	if shouldReset {
+		return performAtomicResetAt(targetFD, metaFD, existing, opts)
+	}
+
+	if err := ensureOverlayDirsAt(targetFD); err != nil {
 		return BaseImageMeta{}, err
 	}
 
-	empty, err := dirIsEmptyAt(rootFD, UpperDir)
-	if err != nil {
-		return BaseImageMeta{}, err
-	}
-
-	if empty {
+	if upperEmpty {
+		if err := chownDirIfNeededAt(targetFD, UpperDir, opts.OwnerUID, opts.OwnerGID); err != nil {
+			return BaseImageMeta{}, err
+		}
 		meta := BaseImageMeta{
-			ImageRef:       imageRef,
-			ImageDigest:    imageDigest,
-			CreatedAt:      time.Now().UTC(),
-			XattrNamespace: XattrNamespaceUser,
+			ImageRef:        opts.ImageRef,
+			ImageDigest:     opts.ImageDigest,
+			CreatedAt:       time.Now().UTC(),
+			ResetGeneration: opts.ResetGeneration,
+			XattrNamespace:  XattrNamespaceUser,
 		}
 		if existing != nil {
 			meta.RebaseCount = existing.RebaseCount
@@ -136,27 +179,49 @@ func prepareRootDiskAt(rootFD int, imageRef, imageDigest string, reset bool) (Ba
 	if existing == nil {
 		return BaseImageMeta{}, fmt.Errorf(
 			"root disk has data in %s/ but no %s/%s; refusing to mount %s",
-			UpperDir, MetaDir, BaseImageFile, imageRef)
+			UpperDir, MetaDir, BaseImageFile, opts.ImageRef)
 	}
-	if imageDigest != "" && existing.ImageDigest != "" &&
-		normalizeDigest(existing.ImageDigest) != normalizeDigest(imageDigest) {
-		return BaseImageMeta{}, fmt.Errorf(
-			"base image digest mismatch: root disk is pinned to %s (%s) but container uses %s (%s)",
-			existing.ImageRef, existing.ImageDigest, imageRef, imageDigest)
+	if opts.ImageDigest != "" && existing.ImageDigest != "" &&
+		normalizeDigest(existing.ImageDigest) != normalizeDigest(opts.ImageDigest) {
+		switch opts.OnDigestMismatch {
+		case "", DigestMismatchFail:
+			return BaseImageMeta{}, fmt.Errorf(
+				"base image digest mismatch: root disk is pinned to %s (%s) but container uses %s (%s)",
+				existing.ImageRef, existing.ImageDigest, opts.ImageRef, opts.ImageDigest)
+		case DigestMismatchReset:
+			return performAtomicResetAt(targetFD, metaFD, existing, opts)
+		case DigestMismatchAllow:
+			if existing.XattrNamespace != XattrNamespaceUser {
+				if err := migrateUpperDirXattrsAt(targetFD); err != nil {
+					return BaseImageMeta{}, err
+				}
+			}
+			_, _ = fmt.Fprintf(os.Stderr,
+				"overlay-nri: warning: base image digest mismatch allowed (pinned %s (%s), incoming %s (%s)); keeping existing %s/\n",
+				existing.ImageRef, existing.ImageDigest, opts.ImageRef, opts.ImageDigest, UpperDir)
+			if opts.ImageRef != "" {
+				existing.ImageRef = opts.ImageRef
+			}
+			existing.ImageDigest = opts.ImageDigest
+			existing.RebaseCount++
+			if opts.ResetGeneration != "" {
+				existing.ResetGeneration = opts.ResetGeneration
+			}
+			existing.XattrNamespace = XattrNamespaceUser
+			if err := writeBaseImageMetaAt(metaFD, *existing); err != nil {
+				return BaseImageMeta{}, err
+			}
+			clearLegacyMetaFilesAt(metaFD)
+			return *existing, nil
+		}
 	}
 
 	// One-time idempotent migration for pre-userxattr volumes (v0.7.x):
 	// promote trusted.overlay.* xattrs on upper/ to user.overlay.* so the
 	// userxattr overlay mount and unprivileged commit scanner see them.
 	if existing.XattrNamespace != XattrNamespaceUser {
-		upperFD, err := openRealDirAt(rootFD, UpperDir)
-		if err != nil {
-			return BaseImageMeta{}, fmt.Errorf("open %s for xattr migration: %w", UpperDir, err)
-		}
-		migErr := migrateUpperXattrsAt(upperFD)
-		_ = unix.Close(upperFD)
-		if migErr != nil {
-			return BaseImageMeta{}, fmt.Errorf("migrate overlay xattrs to user namespace: %w", migErr)
+		if err := migrateUpperDirXattrsAt(targetFD); err != nil {
+			return BaseImageMeta{}, err
 		}
 		existing.XattrNamespace = XattrNamespaceUser
 		if err := writeBaseImageMetaAt(metaFD, *existing); err != nil {
@@ -166,6 +231,113 @@ func prepareRootDiskAt(rootFD int, imageRef, imageDigest string, reset bool) (Ba
 	}
 
 	return *existing, nil
+}
+
+func performAtomicResetAt(targetFD, metaFD int, existing *BaseImageMeta, opts PrepareOptions) (BaseImageMeta, error) {
+	pid := os.Getpid()
+	trashNames := make([]string, 0, 3)
+	for _, dir := range []string{UpperDir, WorkDir, legacyMergedDir} {
+		trashName := fmt.Sprintf("%s%s.%d.%d", resetTrashPrefix, dir, pid, metaTmpSeq.Add(1))
+		if err := unix.Renameat(targetFD, dir, targetFD, trashName); err != nil {
+			if errors.Is(err, unix.ENOENT) {
+				continue
+			}
+			return BaseImageMeta{}, fmt.Errorf("rename %s to %s: %w", dir, trashName, err)
+		}
+		trashNames = append(trashNames, trashName)
+	}
+	if err := ensureOverlayDirsAt(targetFD); err != nil {
+		return BaseImageMeta{}, err
+	}
+	if err := chownDirIfNeededAt(targetFD, UpperDir, opts.OwnerUID, opts.OwnerGID); err != nil {
+		return BaseImageMeta{}, err
+	}
+	if err := unix.Fsync(targetFD); err != nil && !errors.Is(err, unix.EINVAL) {
+		return BaseImageMeta{}, fmt.Errorf("fsync target dir: %w", err)
+	}
+
+	rebaseCount := 1
+	if existing != nil {
+		rebaseCount = existing.RebaseCount + 1
+	}
+	meta := BaseImageMeta{
+		ImageRef:        opts.ImageRef,
+		ImageDigest:     opts.ImageDigest,
+		CreatedAt:       time.Now().UTC(),
+		RebaseCount:     rebaseCount,
+		ResetGeneration: opts.ResetGeneration,
+		XattrNamespace:  XattrNamespaceUser,
+	}
+	if err := writeBaseImageMetaAt(metaFD, meta); err != nil {
+		return BaseImageMeta{}, err
+	}
+	clearLegacyMetaFilesAt(metaFD)
+
+	for _, trashName := range trashNames {
+		if err := removeEntryAt(targetFD, trashName); err != nil {
+			return BaseImageMeta{}, fmt.Errorf("remove %s: %w", trashName, err)
+		}
+	}
+	return meta, nil
+}
+
+func chownDirIfNeededAt(parentFD int, name string, uid, gid int) error {
+	if uid < 0 || gid < 0 {
+		return nil
+	}
+	fd, err := openRealDirAt(parentFD, name)
+	if err != nil {
+		return fmt.Errorf("open %s for chown: %w", name, err)
+	}
+	defer func() { _ = unix.Close(fd) }()
+	if err := unix.Fchown(fd, uid, gid); err != nil {
+		return fmt.Errorf("fchown %s (%d:%d): %w", name, uid, gid, err)
+	}
+	return nil
+}
+
+func sweepOrphanedMetaTmpAt(metaFD int) error {
+	names, err := readDirNamesAt(metaFD)
+	if err != nil {
+		return err
+	}
+	tmpPrefix := "." + BaseImageFile + "."
+	for _, name := range names {
+		if strings.HasPrefix(name, tmpPrefix) && strings.HasSuffix(name, ".tmp") {
+			if err := removeEntryAt(metaFD, name); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func sweepOrphanedTrashAt(targetFD int) error {
+	names, err := readDirNamesAt(targetFD)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		if strings.HasPrefix(name, resetTrashPrefix) {
+			if err := removeEntryAt(targetFD, name); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func migrateUpperDirXattrsAt(targetFD int) error {
+	upperFD, err := openRealDirAt(targetFD, UpperDir)
+	if err != nil {
+		return fmt.Errorf("open %s for xattr migration: %w", UpperDir, err)
+	}
+	migErr := migrateUpperXattrsAt(upperFD)
+	_ = unix.Close(upperFD)
+	if migErr != nil {
+		return fmt.Errorf("migrate overlay xattrs to user namespace: %w", migErr)
+	}
+	return nil
 }
 
 // normalizeDigest extracts the canonical "<algo>:<hex>" digest from either a
