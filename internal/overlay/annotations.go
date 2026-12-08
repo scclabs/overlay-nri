@@ -20,75 +20,64 @@ import (
 	"fmt"
 	"math"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
 )
 
+// Annotation keys are "<prefix><key>.<container>" where <prefix> defaults to
+// DefaultAnnotationPrefix and may be overridden with --annotation-prefix.
 const (
-	// AnnotationPrefix namespaces all Pod annotations consumed by overlay-nri.
-	AnnotationPrefix = "overlay.nri.scclabs.dev/"
+	// AnnotationKeyMount enables the persistent rootfs overlay for container <c>:
+	//   <prefix>mount.<c>: "/mnt/.overlay-rootdisk"
+	AnnotationKeyMount = "mount."
+	// AnnotationKeyReset atomically clears upper/ and work/ before mounting when "true".
+	AnnotationKeyReset = "reset."
+	// AnnotationKeyResetGeneration resets upper/ and work/ once whenever the value
+	// differs from the resetGeneration recorded in base-image.json.
+	AnnotationKeyResetGeneration = "reset-generation."
+	// AnnotationKeyOnDigestMismatch selects "fail" | "reset" | "allow" when upper/
+	// is non-empty and the base image digest differs from the pinned digest.
+	AnnotationKeyOnDigestMismatch = "on-digest-mismatch."
+	// AnnotationKeyShmSizePercent resizes /dev/shm to 1-100% of the memory limit.
+	AnnotationKeyShmSizePercent = "shm-size-percent."
+	// AnnotationKeyShmSize resizes /dev/shm to an explicit byte quantity
+	// (mutually exclusive with shm-size-percent).
+	AnnotationKeyShmSize = "shm-size."
+	// AnnotationKeyEphemeralPaths lists container paths mounted as tmpfs.
+	AnnotationKeyEphemeralPaths = "ephemeral-paths."
+	// AnnotationKeyLowerMounts lists container volume mounts removed from the
+	// container and stacked as read-only OverlayFS lowerdirs above the image.
+	AnnotationKeyLowerMounts = "lower-mounts."
+	// AnnotationKeySubDir isolates upper/work/.meta inside a relative subdirectory.
+	AnnotationKeySubDir = "subdir."
+	// AnnotationKeyVolatile enables the OverlayFS "volatile" mount option when "true".
+	AnnotationKeyVolatile = "volatile."
+	// AnnotationKeyBaseImage records the human-readable base image reference.
+	AnnotationKeyBaseImage = "base-image."
+	// AnnotationKeyBaseDigest pins the immutable base image digest and takes
+	// precedence over runtime-provided image metadata.
+	AnnotationKeyBaseDigest = "base-digest."
+)
 
-	// AnnotationMountPrefix enables persistent rootfs overlay for container <c>:
-	//   overlay.nri.scclabs.dev/mount.<c>: "/mnt/.devbox-rootdisk"
-	AnnotationMountPrefix = AnnotationPrefix + "mount."
+// Full annotation key prefixes under DefaultAnnotationPrefix.
+const (
+	AnnotationMountPrefix            = DefaultAnnotationPrefix + AnnotationKeyMount
+	AnnotationResetPrefix            = DefaultAnnotationPrefix + AnnotationKeyReset
+	AnnotationResetGenerationPrefix  = DefaultAnnotationPrefix + AnnotationKeyResetGeneration
+	AnnotationOnDigestMismatchPrefix = DefaultAnnotationPrefix + AnnotationKeyOnDigestMismatch
+	AnnotationShmSizePercentPrefix   = DefaultAnnotationPrefix + AnnotationKeyShmSizePercent
+	AnnotationShmSizePrefix          = DefaultAnnotationPrefix + AnnotationKeyShmSize
+	AnnotationEphemeralPathsPrefix   = DefaultAnnotationPrefix + AnnotationKeyEphemeralPaths
+	AnnotationLowerMountsPrefix      = DefaultAnnotationPrefix + AnnotationKeyLowerMounts
+	AnnotationSubDirPrefix           = DefaultAnnotationPrefix + AnnotationKeySubDir
+	AnnotationVolatilePrefix         = DefaultAnnotationPrefix + AnnotationKeyVolatile
+	AnnotationBaseImagePrefix        = DefaultAnnotationPrefix + AnnotationKeyBaseImage
+	AnnotationBaseDigestPrefix       = DefaultAnnotationPrefix + AnnotationKeyBaseDigest
+)
 
-	// AnnotationResetPrefix atomically clears upper/ and work/ before mounting
-	// when set to "true":
-	//   overlay.nri.scclabs.dev/reset.<c>: "true"
-	AnnotationResetPrefix = AnnotationPrefix + "reset."
-
-	// AnnotationResetGenerationPrefix resets upper/ and work/ once whenever the
-	// generation string differs from the recorded base-image.json resetGeneration:
-	//   overlay.nri.scclabs.dev/reset-generation.<c>: "v2"
-	AnnotationResetGenerationPrefix = AnnotationPrefix + "reset-generation."
-
-	// AnnotationOnDigestMismatchPrefix controls behavior when upper/ is non-empty
-	// and the container's base image digest differs from the pinned digest:
-	//   overlay.nri.scclabs.dev/on-digest-mismatch.<c>: "fail" | "reset" | "allow"
-	AnnotationOnDigestMismatchPrefix = AnnotationPrefix + "on-digest-mismatch."
-
-	// AnnotationShmSizePercentPrefix optionally resizes /dev/shm tmpfs to a
-	// percentage (1-100) of the container's cgroup memory limit:
-	//   overlay.nri.scclabs.dev/shm-size-percent.<c>: "50"
-	AnnotationShmSizePercentPrefix = AnnotationPrefix + "shm-size-percent."
-
-	// AnnotationShmSizePrefix optionally resizes /dev/shm tmpfs to an explicit
-	// byte quantity (mutually exclusive with shm-size-percent.<c>):
-	//   overlay.nri.scclabs.dev/shm-size.<c>: "2Gi"
-	AnnotationShmSizePrefix = AnnotationPrefix + "shm-size."
-
-	// AnnotationEphemeralPathsPrefix specifies a comma-separated list of container
-	// paths to mount as container-local tmpfs inside the merged root:
-	//   overlay.nri.scclabs.dev/ephemeral-paths.<c>: "/tmp,/var/cache"
-	AnnotationEphemeralPathsPrefix = AnnotationPrefix + "ephemeral-paths."
-
-	// AnnotationLowerMountsPrefix specifies a comma-separated list of existing
-	// container volume mounts to remove and stack as read-only OverlayFS lowerdirs:
-	//   overlay.nri.scclabs.dev/lower-mounts.<c>: "/opt/sdk,/opt/models"
-	AnnotationLowerMountsPrefix = AnnotationPrefix + "lower-mounts."
-
-	// AnnotationSubDirPrefix isolates a container's upper/work/.meta inside a
-	// relative subdirectory of the rootdisk volume:
-	//   overlay.nri.scclabs.dev/subdir.<c>: "team-a/devbox"
-	AnnotationSubDirPrefix = AnnotationPrefix + "subdir."
-
-	// AnnotationVolatilePrefix enables OverlayFS "volatile" mount option when "true":
-	//   overlay.nri.scclabs.dev/volatile.<c>: "true"
-	AnnotationVolatilePrefix = AnnotationPrefix + "volatile."
-
-	// AnnotationBaseImagePrefix optionally records the human-readable base
-	// image reference (used on containerd < 2.1 where NRI container.Image is absent).
-	AnnotationBaseImagePrefix = AnnotationPrefix + "base-image."
-
-	// AnnotationBaseDigestPrefix optionally pins the immutable base image digest
-	// (takes precedence over NRI container.Image.Digest for containerd 1.7/2.0 compatibility).
-	AnnotationBaseDigestPrefix = AnnotationPrefix + "base-digest."
-
-	digestMismatchFail  = "fail"
-	digestMismatchReset = "reset"
-	digestMismatchAllow = "allow"
-
+const (
 	shmPageSize           = 4096
 	maxPathLen            = 4096
 	maxAnnotationValueLen = 512
@@ -96,6 +85,8 @@ const (
 	maxSubDirLen          = 256
 	maxEphemeralPaths     = 32
 	maxLowerMounts        = 16
+	maxAnnotationPrefix   = 200
+	annotationKeyBufLen   = 256
 )
 
 // ContainerConfig is the parsed overlay configuration for one container.
@@ -115,193 +106,241 @@ type ContainerConfig struct {
 }
 
 // ParseContainerConfig extracts the overlay-nri configuration for containerName
-// from Pod annotations. It returns (nil, nil) when overlay-nri is not enabled
-// for that container.
+// from Pod annotations under DefaultAnnotationPrefix. It returns (nil, nil) when
+// overlay-nri is not enabled for that container.
 func ParseContainerConfig(annotations map[string]string, containerName string) (*ContainerConfig, error) {
-	cfg, ok, err := parseContainerConfig(annotations, containerName)
+	return ParseContainerConfigWithPrefix(annotations, DefaultAnnotationPrefix, containerName)
+}
+
+// ParseContainerConfigWithPrefix is ParseContainerConfig with a custom
+// annotation prefix (validated by ValidateAnnotationPrefix).
+func ParseContainerConfigWithPrefix(annotations map[string]string, prefix, containerName string) (*ContainerConfig, error) {
+	if err := ValidateAnnotationPrefix(prefix); err != nil {
+		return nil, err
+	}
+	cfg, ok, err := parseContainerConfig(annotations, prefix, containerName)
 	if err != nil || !ok {
 		return nil, err
 	}
-	out := new(ContainerConfig)
+	out := new(ContainerConfig) // allocate only for opted-in containers
 	*out = cfg
 	return out, nil
 }
 
-// parseContainerConfig is the zero-heap-allocation fast path used by CreateContainer
-// when a Pod does not opt in (or avoids extra ContainerConfig heap allocation).
-func parseContainerConfig(annotations map[string]string, containerName string) (ContainerConfig, bool, error) {
+// annotationReader looks up "<prefix><key><container>" keys without heap
+// allocations when the key fits into a stack buffer.
+type annotationReader struct {
+	annotations map[string]string
+	prefix      string
+	container   string
+}
+
+func (r annotationReader) lookup(key string) (string, bool) {
+	if len(r.prefix)+len(key)+len(r.container) <= annotationKeyBufLen {
+		var buf [annotationKeyBufLen]byte
+		n := copy(buf[:], r.prefix)
+		n += copy(buf[n:], key)
+		n += copy(buf[n:], r.container)
+		v, ok := r.annotations[string(buf[:n])]
+		return v, ok
+	}
+	v, ok := r.annotations[r.prefix+key+r.container]
+	return v, ok
+}
+
+// name renders the full annotation key for error messages (slow path only).
+func (r annotationReader) name(key string) string {
+	return r.prefix + key + r.container
+}
+
+// value returns the trimmed annotation value, rejecting control characters.
+func (r annotationReader) value(key string) (string, bool, error) {
+	raw, ok := r.lookup(key)
+	if !ok {
+		return "", false, nil
+	}
+	if HasControlChars(raw) {
+		return "", true, fmt.Errorf("invalid %s: must not contain control characters", r.name(key))
+	}
+	return strings.TrimSpace(raw), true, nil
+}
+
+func (r annotationReader) boolValue(key string) (bool, error) {
+	v, ok, err := r.value(key)
+	if err != nil || !ok || v == "" {
+		return false, err
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		return false, fmt.Errorf("invalid %s %q: %w", r.name(key), v, err)
+	}
+	return b, nil
+}
+
+// parseContainerConfig is the zero-heap-allocation fast path used by
+// CreateContainer when a Pod does not opt in.
+func parseContainerConfig(annotations map[string]string, prefix, containerName string) (ContainerConfig, bool, error) {
 	if len(annotations) == 0 || containerName == "" {
 		return ContainerConfig{}, false, nil
 	}
-	rawMount, ok := lookupPrefixedAnnotation(annotations, AnnotationMountPrefix, containerName)
+	r := annotationReader{annotations: annotations, prefix: prefix, container: containerName}
+	rawMount, ok := r.lookup(AnnotationKeyMount)
 	if !ok {
 		return ContainerConfig{}, false, nil
 	}
-	if hasControlChars(rawMount) {
-		return ContainerConfig{}, false, fmt.Errorf("invalid %s%s %q: must not contain control characters", AnnotationMountPrefix, containerName, rawMount)
+	cfg, err := r.parse(rawMount)
+	if err != nil {
+		return ContainerConfig{}, false, err
 	}
-	mountPath := strings.TrimSpace(rawMount)
-	if err := validateContainerPath(mountPath); err != nil {
-		return ContainerConfig{}, false, fmt.Errorf("invalid %s%s %q: %w", AnnotationMountPrefix, containerName, rawMount, err)
-	}
-	cleanMount := cleanAbsPath(mountPath)
-	if isReservedContainerMount(cleanMount) {
-		return ContainerConfig{}, false, fmt.Errorf("invalid %s%s %q: reserved system path", AnnotationMountPrefix, containerName, rawMount)
-	}
-
-	var baseImage string
-	if rawImg, ok := lookupPrefixedAnnotation(annotations, AnnotationBaseImagePrefix, containerName); ok {
-		if hasControlChars(rawImg) {
-			return ContainerConfig{}, false, fmt.Errorf("invalid %s%s: must not contain control characters", AnnotationBaseImagePrefix, containerName)
-		}
-		baseImage = strings.TrimSpace(rawImg)
-		if err := validateImageRef(baseImage); err != nil {
-			return ContainerConfig{}, false, fmt.Errorf("invalid %s%s: %w", AnnotationBaseImagePrefix, containerName, err)
-		}
-	}
-
-	var baseDigest string
-	if rawDigest, ok := lookupPrefixedAnnotation(annotations, AnnotationBaseDigestPrefix, containerName); ok {
-		if hasControlChars(rawDigest) {
-			return ContainerConfig{}, false, fmt.Errorf("invalid %s%s: must not contain control characters", AnnotationBaseDigestPrefix, containerName)
-		}
-		baseDigest = strings.TrimSpace(rawDigest)
-		if err := validateDigest(baseDigest); err != nil {
-			return ContainerConfig{}, false, fmt.Errorf("invalid %s%s: %w", AnnotationBaseDigestPrefix, containerName, err)
-		}
-	}
-
-	cfg := ContainerConfig{
-		MountPath:        cleanMount,
-		OnDigestMismatch: digestMismatchFail,
-		BaseImage:        baseImage,
-		BaseDigest:       baseDigest,
-	}
-
-	if rawReset, ok := lookupPrefixedAnnotation(annotations, AnnotationResetPrefix, containerName); ok {
-		if hasControlChars(rawReset) {
-			return ContainerConfig{}, false, fmt.Errorf("invalid %s%s: must not contain control characters", AnnotationResetPrefix, containerName)
-		}
-		if trimmed := strings.TrimSpace(rawReset); trimmed != "" {
-			v, err := strconv.ParseBool(trimmed)
-			if err != nil {
-				return ContainerConfig{}, false, fmt.Errorf("invalid %s%s %q: %w", AnnotationResetPrefix, containerName, trimmed, err)
-			}
-			cfg.Reset = v
-		}
-	}
-
-	if rawGen, ok := lookupPrefixedAnnotation(annotations, AnnotationResetGenerationPrefix, containerName); ok {
-		if hasControlChars(rawGen) {
-			return ContainerConfig{}, false, fmt.Errorf("invalid %s%s: must not contain control characters", AnnotationResetGenerationPrefix, containerName)
-		}
-		if trimmed := strings.TrimSpace(rawGen); trimmed != "" {
-			if err := validateResetGeneration(trimmed); err != nil {
-				return ContainerConfig{}, false, fmt.Errorf("invalid %s%s: %w", AnnotationResetGenerationPrefix, containerName, err)
-			}
-			cfg.ResetGeneration = trimmed
-		}
-	}
-
-	if rawMismatch, ok := lookupPrefixedAnnotation(annotations, AnnotationOnDigestMismatchPrefix, containerName); ok {
-		if hasControlChars(rawMismatch) {
-			return ContainerConfig{}, false, fmt.Errorf("invalid %s%s: must not contain control characters", AnnotationOnDigestMismatchPrefix, containerName)
-		}
-		if trimmed := strings.TrimSpace(rawMismatch); trimmed != "" {
-			switch trimmed {
-			case digestMismatchFail, digestMismatchReset, digestMismatchAllow:
-				cfg.OnDigestMismatch = trimmed
-			default:
-				return ContainerConfig{}, false, fmt.Errorf("invalid %s%s %q: must be %q, %q, or %q",
-					AnnotationOnDigestMismatchPrefix, containerName, trimmed, digestMismatchFail, digestMismatchReset, digestMismatchAllow)
-			}
-		}
-	}
-
-	var hasShmPct bool
-	if rawShm, ok := lookupPrefixedAnnotation(annotations, AnnotationShmSizePercentPrefix, containerName); ok {
-		if hasControlChars(rawShm) {
-			return ContainerConfig{}, false, fmt.Errorf("invalid %s%s: must not contain control characters", AnnotationShmSizePercentPrefix, containerName)
-		}
-		if trimmed := strings.TrimSpace(rawShm); trimmed != "" {
-			hasShmPct = true
-			pct, err := strconv.Atoi(trimmed)
-			if err != nil || pct < 1 || pct > 100 {
-				return ContainerConfig{}, false, fmt.Errorf("invalid %s%s %q: must be an integer between 1 and 100",
-					AnnotationShmSizePercentPrefix, containerName, trimmed)
-			}
-			cfg.ShmSizePercent = pct
-		}
-	}
-
-	if rawShmSize, ok := lookupPrefixedAnnotation(annotations, AnnotationShmSizePrefix, containerName); ok {
-		if hasControlChars(rawShmSize) {
-			return ContainerConfig{}, false, fmt.Errorf("invalid %s%s: must not contain control characters", AnnotationShmSizePrefix, containerName)
-		}
-		if trimmed := strings.TrimSpace(rawShmSize); trimmed != "" {
-			if hasShmPct {
-				return ContainerConfig{}, false, fmt.Errorf("invalid %s%s: mutually exclusive with %s%s",
-					AnnotationShmSizePrefix, containerName, AnnotationShmSizePercentPrefix, containerName)
-			}
-			sz, err := ParseByteSize(trimmed)
-			if err != nil {
-				return ContainerConfig{}, false, fmt.Errorf("invalid %s%s %q: %w", AnnotationShmSizePrefix, containerName, rawShmSize, err)
-			}
-			cfg.ShmSizeBytes = sz
-		}
-	}
-
-	if rawEph, ok := lookupPrefixedAnnotation(annotations, AnnotationEphemeralPathsPrefix, containerName); ok {
-		paths, err := parseCSVContainerPaths(rawEph, cleanMount, maxEphemeralPaths)
-		if err != nil {
-			return ContainerConfig{}, false, fmt.Errorf("invalid %s%s: %w", AnnotationEphemeralPathsPrefix, containerName, err)
-		}
-		cfg.EphemeralPaths = paths
-	}
-
-	if rawLower, ok := lookupPrefixedAnnotation(annotations, AnnotationLowerMountsPrefix, containerName); ok {
-		mounts, err := parseCSVContainerPaths(rawLower, cleanMount, maxLowerMounts)
-		if err != nil {
-			return ContainerConfig{}, false, fmt.Errorf("invalid %s%s: %w", AnnotationLowerMountsPrefix, containerName, err)
-		}
-		cfg.LowerMounts = mounts
-	}
-
-	if rawSubDir, ok := lookupPrefixedAnnotation(annotations, AnnotationSubDirPrefix, containerName); ok {
-		if err := ValidateSubDir(rawSubDir); err != nil {
-			return ContainerConfig{}, false, fmt.Errorf("invalid %s%s %q: %w", AnnotationSubDirPrefix, containerName, rawSubDir, err)
-		}
-		cfg.SubDir = strings.TrimSpace(rawSubDir)
-	}
-
-	if rawVolatile, ok := lookupPrefixedAnnotation(annotations, AnnotationVolatilePrefix, containerName); ok {
-		if hasControlChars(rawVolatile) {
-			return ContainerConfig{}, false, fmt.Errorf("invalid %s%s: must not contain control characters", AnnotationVolatilePrefix, containerName)
-		}
-		if trimmed := strings.TrimSpace(rawVolatile); trimmed != "" {
-			v, err := strconv.ParseBool(trimmed)
-			if err != nil {
-				return ContainerConfig{}, false, fmt.Errorf("invalid %s%s %q: %w", AnnotationVolatilePrefix, containerName, trimmed, err)
-			}
-			cfg.Volatile = v
-		}
-	}
-
 	return cfg, true, nil
 }
 
-// lookupPrefixedAnnotation constructs prefix+containerName on the stack when it
-// fits in 128 bytes so non-opted-in Pods incur zero heap allocations.
-func lookupPrefixedAnnotation(annotations map[string]string, prefix, containerName string) (string, bool) {
-	if len(prefix)+len(containerName) <= 128 {
-		var buf [128]byte
-		n := copy(buf[:], prefix)
-		n += copy(buf[n:], containerName)
-		v, ok := annotations[string(buf[:n])]
-		return v, ok
+func (r annotationReader) parse(rawMount string) (ContainerConfig, error) {
+	fail := func(key string, format string, args ...any) (ContainerConfig, error) {
+		return ContainerConfig{}, fmt.Errorf("invalid %s: %s", r.name(key), fmt.Sprintf(format, args...))
 	}
-	v, ok := annotations[prefix+containerName]
-	return v, ok
+	if HasControlChars(rawMount) {
+		return fail(AnnotationKeyMount, "must not contain control characters")
+	}
+	mountPath := strings.TrimSpace(rawMount)
+	if err := validateContainerPath(mountPath); err != nil {
+		return fail(AnnotationKeyMount, "%q: %v", rawMount, err)
+	}
+	cfg := ContainerConfig{MountPath: cleanAbsPath(mountPath), OnDigestMismatch: DigestMismatchFail}
+	if isReservedContainerMount(cfg.MountPath) {
+		return fail(AnnotationKeyMount, "%q: reserved system path", rawMount)
+	}
+
+	var err error
+	if cfg.BaseImage, _, err = r.value(AnnotationKeyBaseImage); err != nil {
+		return ContainerConfig{}, err
+	}
+	if err := validateImageRef(cfg.BaseImage); err != nil {
+		return fail(AnnotationKeyBaseImage, "%v", err)
+	}
+	if cfg.BaseDigest, _, err = r.value(AnnotationKeyBaseDigest); err != nil {
+		return ContainerConfig{}, err
+	}
+	if err := validateDigest(cfg.BaseDigest); err != nil {
+		return fail(AnnotationKeyBaseDigest, "%v", err)
+	}
+	if cfg.Reset, err = r.boolValue(AnnotationKeyReset); err != nil {
+		return ContainerConfig{}, err
+	}
+	if cfg.Volatile, err = r.boolValue(AnnotationKeyVolatile); err != nil {
+		return ContainerConfig{}, err
+	}
+
+	gen, _, err := r.value(AnnotationKeyResetGeneration)
+	if err != nil {
+		return ContainerConfig{}, err
+	}
+	if err := validateResetGeneration(gen); err != nil {
+		return fail(AnnotationKeyResetGeneration, "%v", err)
+	}
+	cfg.ResetGeneration = gen
+
+	if mismatch, _, err := r.value(AnnotationKeyOnDigestMismatch); err != nil {
+		return ContainerConfig{}, err
+	} else if mismatch != "" {
+		if err := ValidateDigestMismatchPolicy(mismatch); err != nil {
+			return fail(AnnotationKeyOnDigestMismatch, "%v", err)
+		}
+		cfg.OnDigestMismatch = mismatch
+	}
+
+	pct, _, err := r.value(AnnotationKeyShmSizePercent)
+	if err != nil {
+		return ContainerConfig{}, err
+	}
+	if pct != "" {
+		n, convErr := strconv.Atoi(pct)
+		if convErr != nil || n < 1 || n > 100 {
+			return fail(AnnotationKeyShmSizePercent, "%q: must be an integer between 1 and 100", pct)
+		}
+		cfg.ShmSizePercent = n
+	}
+	if size, _, err := r.value(AnnotationKeyShmSize); err != nil {
+		return ContainerConfig{}, err
+	} else if size != "" {
+		if cfg.ShmSizePercent > 0 {
+			return fail(AnnotationKeyShmSize, "mutually exclusive with %s", r.name(AnnotationKeyShmSizePercent))
+		}
+		if cfg.ShmSizeBytes, err = ParseByteSize(size); err != nil {
+			return fail(AnnotationKeyShmSize, "%q: %v", size, err)
+		}
+	}
+
+	if raw, ok := r.lookup(AnnotationKeyEphemeralPaths); ok {
+		if cfg.EphemeralPaths, err = parseCSVContainerPaths(raw, cfg.MountPath, maxEphemeralPaths); err != nil {
+			return fail(AnnotationKeyEphemeralPaths, "%v", err)
+		}
+		for i, a := range cfg.EphemeralPaths {
+			for _, b := range cfg.EphemeralPaths[i+1:] {
+				if isPathWithin(a, b) || isPathWithin(b, a) {
+					return fail(AnnotationKeyEphemeralPaths, "paths %q and %q must not be nested", a, b)
+				}
+			}
+		}
+	}
+	if raw, ok := r.lookup(AnnotationKeyLowerMounts); ok {
+		if cfg.LowerMounts, err = parseCSVContainerPaths(raw, cfg.MountPath, maxLowerMounts); err != nil {
+			return fail(AnnotationKeyLowerMounts, "%v", err)
+		}
+		for _, lm := range cfg.LowerMounts {
+			if slices.Contains(cfg.EphemeralPaths, lm) {
+				return fail(AnnotationKeyEphemeralPaths, "path %q is also listed in %s", lm, r.name(AnnotationKeyLowerMounts))
+			}
+		}
+	}
+
+	if sub, ok, err := r.value(AnnotationKeySubDir); err != nil {
+		return ContainerConfig{}, err
+	} else if ok {
+		if err := ValidateSubDir(sub); err != nil {
+			return fail(AnnotationKeySubDir, "%q: %v", sub, err)
+		}
+		cfg.SubDir = sub
+	}
+	return cfg, nil
+}
+
+// ValidateAnnotationPrefix checks that prefix is a DNS subdomain followed by
+// '/', as required for Kubernetes annotation key prefixes.
+func ValidateAnnotationPrefix(prefix string) error {
+	if len(prefix) < 2 || len(prefix) > maxAnnotationPrefix || prefix[len(prefix)-1] != '/' {
+		return fmt.Errorf("invalid annotation prefix %q: must be a DNS subdomain ending with '/' (max %d chars)", prefix, maxAnnotationPrefix)
+	}
+	for label := range strings.SplitSeq(prefix[:len(prefix)-1], ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return fmt.Errorf("invalid annotation prefix %q: invalid DNS label %q", prefix, label)
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+				return fmt.Errorf("invalid annotation prefix %q: invalid DNS label %q", prefix, label)
+			}
+		}
+	}
+	return nil
+}
+
+// ValidateDigestMismatchPolicy accepts "", "fail", "reset", or "allow".
+func ValidateDigestMismatchPolicy(policy string) error {
+	switch policy {
+	case "", DigestMismatchFail, DigestMismatchReset, DigestMismatchAllow:
+		return nil
+	default:
+		return fmt.Errorf("invalid on-digest-mismatch policy %q: must be %q, %q, or %q",
+			policy, DigestMismatchFail, DigestMismatchReset, DigestMismatchAllow)
+	}
+}
+
+// isPathWithin reports whether child is strictly beneath parent (both clean
+// absolute paths).
+func isPathWithin(child, parent string) bool {
+	return len(child) > len(parent) && strings.HasPrefix(child, parent) &&
+		(parent == "/" || child[len(parent)] == '/')
 }
 
 func cleanAbsPath(p string) string {
@@ -311,7 +350,8 @@ func cleanAbsPath(p string) string {
 	return path.Clean(p)
 }
 
-func hasControlChars(s string) bool {
+// HasControlChars reports whether s contains ASCII control characters.
+func HasControlChars(s string) bool {
 	for i := 0; i < len(s); i++ {
 		b := s[i]
 		if b < 0x20 || b == 0x7f {
@@ -328,7 +368,7 @@ func validateCleanAbsPath(p string, rejectColon bool) error {
 	if len(p) > maxPathLen {
 		return fmt.Errorf("path exceeds maximum length %d", maxPathLen)
 	}
-	if hasControlChars(p) {
+	if HasControlChars(p) {
 		return fmt.Errorf("must not contain control characters")
 	}
 	if strings.Contains(p, "//") || strings.ContainsAny(p, ",\\") {
@@ -403,7 +443,7 @@ func validateImageRef(ref string) error {
 	if len(ref) > maxAnnotationValueLen {
 		return fmt.Errorf("exceeds maximum length %d", maxAnnotationValueLen)
 	}
-	if hasControlChars(ref) || strings.ContainsAny(ref, " \t") {
+	if HasControlChars(ref) || strings.ContainsAny(ref, " \t") {
 		return fmt.Errorf("must not contain whitespace or control characters")
 	}
 	return nil
@@ -416,7 +456,7 @@ func validateDigest(d string) error {
 	if len(d) > maxAnnotationValueLen {
 		return fmt.Errorf("exceeds maximum length %d", maxAnnotationValueLen)
 	}
-	if hasControlChars(d) || strings.ContainsAny(d, " \t/\\,") {
+	if HasControlChars(d) || strings.ContainsAny(d, " \t/\\,") {
 		return fmt.Errorf("contains invalid characters")
 	}
 	colon := strings.IndexByte(d, ':')
@@ -467,7 +507,7 @@ func ExtractImageDigest(ref string) (imageRef, digest string) {
 // overflows, and sizes smaller than 4096 bytes, rounding down to a 4096-byte
 // page boundary.
 func ParseByteSize(s string) (int64, error) {
-	if hasControlChars(s) {
+	if HasControlChars(s) {
 		return 0, fmt.Errorf("must not contain control characters")
 	}
 	trimmed := strings.TrimSpace(s)
@@ -536,14 +576,14 @@ func validateResetGeneration(gen string) error {
 	if len(gen) > maxResetGenerationLen {
 		return fmt.Errorf("exceeds maximum length %d", maxResetGenerationLen)
 	}
-	if hasControlChars(gen) || strings.ContainsFunc(gen, unicode.IsSpace) {
+	if HasControlChars(gen) || strings.ContainsFunc(gen, unicode.IsSpace) {
 		return fmt.Errorf("must not contain whitespace or control characters")
 	}
 	return nil
 }
 
 func parseCSVContainerPaths(raw, mountPath string, maxCount int) ([]string, error) {
-	if hasControlChars(raw) {
+	if HasControlChars(raw) {
 		return nil, fmt.Errorf("must not contain control characters")
 	}
 	trimmed := strings.TrimSpace(raw)
@@ -597,36 +637,27 @@ func parseCSVContainerPaths(raw, mountPath string, maxCount int) ([]string, erro
 	return out, nil
 }
 
-// ValidateSubDir validates a relative subdirectory path used to isolate a
-// container's upper/work/.meta directories within a shared rootdisk volume.
+// ValidateSubDir validates a clean relative subdirectory path (no surrounding
+// whitespace) used to isolate upper/work/.meta within a shared rootdisk volume.
 func ValidateSubDir(p string) error {
-	if hasControlChars(p) {
-		return fmt.Errorf("must not contain control characters")
-	}
-	trimmed := strings.TrimSpace(p)
-	if trimmed == "" {
+	switch {
+	case p == "":
 		return fmt.Errorf("subdir must not be empty")
-	}
-	if len(trimmed) > maxSubDirLen {
+	case len(p) > maxSubDirLen:
 		return fmt.Errorf("subdir exceeds maximum length %d", maxSubDirLen)
+	case HasControlChars(p):
+		return fmt.Errorf("subdir must not contain control characters")
+	case p != strings.TrimSpace(p):
+		return fmt.Errorf("subdir must not have leading or trailing whitespace")
+	case p[0] == '/' || p[len(p)-1] == '/':
+		return fmt.Errorf("subdir must be a relative path without leading or trailing '/'")
+	case strings.ContainsAny(p, ",\\:"):
+		return fmt.Errorf("subdir must not contain ',', '\\', or ':'")
 	}
-	if trimmed[0] == '/' {
-		return fmt.Errorf("subdir must be a relative path")
-	}
-	if strings.HasSuffix(trimmed, "/") {
-		return fmt.Errorf("subdir must not end with '/'")
-	}
-	if strings.Contains(trimmed, "//") || strings.ContainsAny(trimmed, ",\\:") {
-		return fmt.Errorf("subdir must be clean and contain no '//', ',', '\\', or ':'")
-	}
-	for seg := range strings.SplitSeq(trimmed, "/") {
+	for seg := range strings.SplitSeq(p, "/") {
 		if seg == "" || seg == "." || seg == ".." {
-			return fmt.Errorf("subdir must not contain '.' or '..' segments")
+			return fmt.Errorf("subdir must not contain empty, '.' or '..' segments")
 		}
-	}
-	clean := path.Clean(trimmed)
-	if clean == "." || clean == ".." || clean != trimmed {
-		return fmt.Errorf("subdir must be a clean relative path")
 	}
 	return nil
 }
@@ -634,7 +665,7 @@ func ValidateSubDir(p string) error {
 // ValidateAllowedPrefix validates a configured host path prefix for rootdisk
 // policy allowlists.
 func ValidateAllowedPrefix(p string) error {
-	if hasControlChars(p) {
+	if HasControlChars(p) {
 		return fmt.Errorf("must not contain control characters")
 	}
 	trimmed := strings.TrimSpace(p)
@@ -652,10 +683,6 @@ func MatchPathPrefix(target, prefix string) bool {
 	if target == "" || prefix == "" || target[0] != '/' || prefix[0] != '/' {
 		return false
 	}
-	cleanTarget := path.Clean(target)
-	cleanPrefix := path.Clean(prefix)
-	if cleanPrefix == "/" {
-		return true
-	}
-	return cleanTarget == cleanPrefix || strings.HasPrefix(cleanTarget, cleanPrefix+"/")
+	t, p := path.Clean(target), path.Clean(prefix)
+	return t == p || isPathWithin(t, p)
 }

@@ -55,6 +55,10 @@ spec:
             - --hook-path={{ .Values.hookInstallPath }}
             - --plugin-name={{ .Values.pluginName }}
             - --plugin-idx={{ .Values.pluginIdx }}
+            {{- /* Omitted when empty (e.g. `helm upgrade --reuse-values` from 0.2.x) so the binary default applies. */}}
+            {{- with .Values.annotationPrefix }}
+            - --annotation-prefix={{ . }}
+            {{- end }}
             - --hook-timeout={{ .Values.hookTimeout }}
             - --inject-status-env={{ .Values.injectStatusEnv }}
             - --log-level={{ .Values.logging.level }}
@@ -91,11 +95,13 @@ spec:
             capabilities:
               drop: ["ALL"]
               # Only DAC_OVERRIDE is needed to connect to containerd's 0700 /var/run/nri/nri.sock
-              # and atomically install the hook binary into /opt/overlay-nri/bin.
+              # and atomically install the hook binary into the host hook directory.
               add: ["DAC_OVERRIDE"]
+          # Liveness probes the kernel flock the daemon holds on /tmp/overlay-nri.live
+          # for its whole lifetime: no heartbeat writes and immune to clock jumps.
           livenessProbe:
             exec:
-              command: ["/overlay-nri", "--liveness", "--hook-path={{ .Values.hookInstallPath }}"]
+              command: ["/overlay-nri", "--liveness", "--live-file=/tmp/overlay-nri.live", "--hook-path={{ .Values.hookInstallPath }}"]
             initialDelaySeconds: 5
             periodSeconds: 15
             timeoutSeconds: 2

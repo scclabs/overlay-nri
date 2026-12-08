@@ -43,23 +43,6 @@ var mountInfoReaderPool = sync.Pool{
 	},
 }
 
-// ParseMountInfo parses proc(5) mountinfo entries with zero strings.Fields allocations.
-func ParseMountInfo(r io.Reader) ([]MountEntry, error) {
-	var entries []MountEntry
-	err := scanMountInfoLines(r, func(line []byte) error {
-		entry, err := parseMountInfoLineBytes(line)
-		if err != nil {
-			return err
-		}
-		entries = append(entries, entry)
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return entries, nil
-}
-
 // DirectChildMountsFromReader scans a mountinfo stream and returns the topmost
 // rootfs MountID and all direct child mounts without allocating MountEntry structs
 // or strings for unrelated host/pod mounts.
@@ -117,17 +100,51 @@ func DirectChildMountsFromReader(r io.Reader, rootfs string) (int, []MountEntry,
 		return -1, nil, fmt.Errorf("rootfs mount %q not found in mountinfo", rootfs)
 	}
 
-	// Filter candidates to direct children of the active topmost rootfsID.
+	// Keep direct children of the active topmost rootfsID, in mount order.
 	children := candidates[:0]
 	for _, c := range candidates {
 		if c.ParentID == rootfsID {
 			children = append(children, c)
 		}
 	}
+	children = dropShadowedMounts(children, rootfs)
 	slices.SortStableFunc(children, func(a, b MountEntry) int {
 		return strings.Compare(a.Target, b.Target)
 	})
 	return rootfsID, children, nil
+}
+
+// dropShadowedMounts removes direct children that are no longer reachable by
+// path: a mount whose target (or an ancestor directory of it below rootfs) was
+// mounted over later in mountinfo order is hidden, and MS_MOVE on its path
+// would hit the covering mount instead (EINVAL). Hidden mounts are invisible
+// to the container anyway, so they are skipped. Runs in O(n * depth).
+func dropShadowedMounts(children []MountEntry, rootfs string) []MountEntry {
+	if len(children) < 2 {
+		return children
+	}
+	last := make(map[string]int, len(children))
+	for i, c := range children {
+		last[c.Target] = i
+	}
+	out := children[:0]
+	for i, c := range children {
+		shadowed := last[c.Target] > i
+		for anc := c.Target; !shadowed; {
+			idx := strings.LastIndexByte(anc, '/')
+			if idx <= len(rootfs) {
+				break
+			}
+			anc = anc[:idx]
+			if j, ok := last[anc]; ok && j > i {
+				shadowed = true
+			}
+		}
+		if !shadowed {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 func hasPrefixBytes(b []byte, prefix string, sep byte) bool {
@@ -265,24 +282,6 @@ func splitMountInfoFields(line []byte) (mountID, parentID int, target, options, 
 	return mountID, parentID, f4, f5, fsTypeTok, nil
 }
 
-func parseMountInfoLineBytes(line []byte) (MountEntry, error) {
-	mountID, parentID, targetRaw, optionsRaw, fsTypeRaw, err := splitMountInfoFields(line)
-	if err != nil {
-		return MountEntry{}, err
-	}
-	target := unescapeMountBytes(targetRaw)
-	if strings.IndexByte(target, 0) >= 0 {
-		return MountEntry{}, fmt.Errorf("mountinfo target contains NUL byte")
-	}
-	return MountEntry{
-		MountID:  mountID,
-		ParentID: parentID,
-		Target:   target,
-		Options:  string(optionsRaw),
-		FSType:   string(fsTypeRaw),
-	}, nil
-}
-
 func parsePosIntBytes(b []byte) int {
 	if len(b) == 0 {
 		return -1
@@ -320,33 +319,3 @@ func unescapeMountBytes(b []byte) string {
 }
 
 func isOctal(c byte) bool { return c >= '0' && c <= '7' }
-
-// DirectChildMounts finds the topmost mount entry at rootfs and returns every
-// mount whose ParentID equals that rootfs MountID (i.e. direct children mounted
-// onto rootfs). Moving each direct child with MS_MOVE automatically carries its
-// own submounts (e.g. /dev/pts, /dev/shm, /proc/driver/nvidia) along intact.
-func DirectChildMounts(entries []MountEntry, rootfs string) (int, []MountEntry, error) {
-	rootfs = strings.TrimSuffix(rootfs, "/")
-	rootfsID := -1
-	for _, e := range entries {
-		if e.Target == rootfs {
-			// Take the last entry so stacked mounts resolve to the active top mount.
-			rootfsID = e.MountID
-		}
-	}
-	if rootfsID < 0 {
-		return -1, nil, fmt.Errorf("rootfs mount %q not found in mountinfo", rootfs)
-	}
-
-	prefix := rootfs + "/"
-	var children []MountEntry
-	for _, e := range entries {
-		if e.ParentID == rootfsID && strings.HasPrefix(e.Target, prefix) {
-			children = append(children, e)
-		}
-	}
-	slices.SortStableFunc(children, func(a, b MountEntry) int {
-		return strings.Compare(a.Target, b.Target)
-	})
-	return rootfsID, children, nil
-}

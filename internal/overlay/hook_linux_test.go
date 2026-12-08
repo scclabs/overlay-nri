@@ -20,11 +20,13 @@ package overlay
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -49,83 +51,133 @@ func mountTmpfs(t *testing.T, dir string) {
 	})
 }
 
-func TestPrepareRootDiskPinResetAndXattrMigration(t *testing.T) {
+func prep(root, image, digest string, reset bool) (BaseImageMeta, error) {
+	return PrepareRootDisk(root, PrepareOptions{ImageRef: image, ImageDigest: digest, Reset: reset})
+}
+
+func fileMode(t *testing.T, p string) os.FileMode {
+	t.Helper()
+	fi, err := os.Lstat(p)
+	if err != nil {
+		t.Fatalf("lstat %s: %v", p, err)
+	}
+	return fi.Mode().Perm()
+}
+
+func openFDCount(t *testing.T) int {
+	t.Helper()
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatalf("read /proc/self/fd: %v", err)
+	}
+	return len(entries)
+}
+
+func TestPrepareRootDiskPinAndReset(t *testing.T) {
 	requireRoot(t)
 
 	root := filepath.Join(t.TempDir(), "rootdisk")
 	mountTmpfs(t, root)
 
-	// 1. Fresh root disk pins the image digest and sets XattrNamespaceUser.
-	meta, err := PrepareRootDisk(root, "ubuntu:24.04", "sha256:aaa", false)
+	// 1. Fresh root disk pins the image digest and records XattrNamespaceUser.
+	meta, err := prep(root, "ubuntu:24.04", "sha256:aaa", false)
 	if err != nil {
 		t.Fatalf("PrepareRootDisk fresh: %v", err)
 	}
 	if meta.ImageDigest != "sha256:aaa" || meta.XattrNamespace != XattrNamespaceUser {
 		t.Fatalf("unexpected fresh meta: %+v", meta)
 	}
+	// .meta/ and work/ are private; upper/ stays traversable as the container "/".
+	if m := fileMode(t, filepath.Join(root, MetaDir)); m != 0o700 {
+		t.Fatalf(".meta mode = %#o, want 0700", m)
+	}
+	if m := fileMode(t, filepath.Join(root, WorkDir)); m != 0o700 {
+		t.Fatalf("work mode = %#o, want 0700", m)
+	}
+	if m := fileMode(t, filepath.Join(root, UpperDir)); m != 0o755 {
+		t.Fatalf("upper mode = %#o, want 0755", m)
+	}
+	if m := fileMode(t, filepath.Join(root, MetaDir, BaseImageFile)); m != 0o600 {
+		t.Fatalf("base-image.json mode = %#o, want 0600", m)
+	}
 
-	// 2. Write a file in upper/ and a directory with legacy trusted.overlay.opaque.
-	opaqueDir := filepath.Join(root, UpperDir, "replaced")
-	if err := os.MkdirAll(opaqueDir, 0o755); err != nil {
-		t.Fatalf("mkdir opaque: %v", err)
+	// 2. Pre-existing permissive .meta/ and work/ are tightened.
+	for _, d := range []string{MetaDir, WorkDir} {
+		if err := os.Chmod(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := unix.Setxattr(opaqueDir, xattrTrustedOpaque, []byte("y"), 0); err != nil {
-		t.Fatalf("set trusted.overlay.opaque: %v", err)
+	if err := os.WriteFile(filepath.Join(root, UpperDir, "data.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatalf("write upper: %v", err)
 	}
-	// Simulate pre-userxattr metadata (no XattrNamespace field) and stale legacy files.
-	legacyMeta := `{"imageRef":"ubuntu:24.04","imageDigest":"sha256:aaa"}`
-	if err := os.WriteFile(filepath.Join(root, MetaDir, BaseImageFile), []byte(legacyMeta), 0o600); err != nil {
-		t.Fatalf("write legacy meta: %v", err)
+	if _, err := prep(root, "ubuntu:24.04", "sha256:aaa", false); err != nil {
+		t.Fatalf("PrepareRootDisk again: %v", err)
 	}
-	legacyOpaque := filepath.Join(root, MetaDir, legacyOpaqueFile)
-	if err := os.WriteFile(legacyOpaque, []byte(`["replaced"]`), 0o600); err != nil {
-		t.Fatalf("write legacy opaque: %v", err)
+	for _, d := range []string{MetaDir, WorkDir} {
+		if m := fileMode(t, filepath.Join(root, d)); m != 0o700 {
+			t.Fatalf("%s mode after re-prepare = %#o, want 0700", d, m)
+		}
 	}
 
 	// 3. Mismatched digest must be refused when upper/ is non-empty.
-	if _, err := PrepareRootDisk(root, "ubuntu:24.04", "sha256:bbb", false); err == nil {
+	if _, err := prep(root, "ubuntu:24.04", "sha256:bbb", false); err == nil {
 		t.Fatalf("expected digest mismatch error")
 	}
+	// A repo@digest reference normalizes to the pinned digest.
+	if _, err := prep(root, "ubuntu:24.04", "docker.io/library/ubuntu@sha256:aaa", false); err != nil {
+		t.Fatalf("normalized digest rejected: %v", err)
+	}
 
-	// 4. Matching digest triggers one-time xattr migration from trusted -> user.
-	meta, err = PrepareRootDisk(root, "ubuntu:24.04", "sha256:aaa", false)
+	// 4. Metadata recording an unsupported xattr namespace is refused.
+	metaPath := filepath.Join(root, MetaDir, BaseImageFile)
+	good, err := os.ReadFile(metaPath)
 	if err != nil {
-		t.Fatalf("PrepareRootDisk migrate: %v", err)
+		t.Fatal(err)
 	}
-	if meta.XattrNamespace != XattrNamespaceUser {
-		t.Fatalf("expected XattrNamespace=%q, got %+v", XattrNamespaceUser, meta)
+	if err := os.WriteFile(metaPath, []byte(`{"imageRef":"ubuntu:24.04","imageDigest":"sha256:aaa","xattrNamespace":"trusted"}`), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	buf := make([]byte, 16)
-	n, err := unix.Getxattr(opaqueDir, xattrUserOpaque, buf)
-	if err != nil || string(buf[:n]) != "y" {
-		t.Fatalf("expected user.overlay.opaque=y, got %q err=%v", string(buf[:n]), err)
+	if _, err := prep(root, "ubuntu:24.04", "sha256:aaa", false); err == nil || !strings.Contains(err.Error(), "xattrNamespace") {
+		t.Fatalf("expected unsupported xattrNamespace error, got %v", err)
 	}
-	if _, err := unix.Getxattr(opaqueDir, xattrTrustedOpaque, buf); err == nil {
-		t.Fatalf("expected trusted.overlay.opaque to be removed after migration")
-	}
-	if _, err := os.Stat(legacyOpaque); !os.IsNotExist(err) {
-		t.Fatalf("expected legacy opaque-dirs.json to be removed after migration, err=%v", err)
+	if err := os.WriteFile(metaPath, good, 0o600); err != nil {
+		t.Fatal(err)
 	}
 
-	// Create a 0000 mode directory in upper/ to ensure reset handles restricted dirs.
+	// 5. Reset handles 0000-mode directories, bumps RebaseCount, pins the new digest.
 	lockedDir := filepath.Join(root, UpperDir, "locked")
 	if err := os.MkdirAll(filepath.Join(lockedDir, "sub"), 0o755); err != nil {
 		t.Fatalf("mkdir locked: %v", err)
 	}
+	if err := os.WriteFile(filepath.Join(lockedDir, "sub", "f"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(lockedDir, "sub"), 0); err != nil {
+		t.Fatalf("chmod 0000: %v", err)
+	}
 	if err := os.Chmod(lockedDir, 0); err != nil {
 		t.Fatalf("chmod 0000: %v", err)
 	}
-
-	// 5. Reset wipes upper/ and bumps RebaseCount, allowing a new base digest.
-	meta, err = PrepareRootDisk(root, "ubuntu:24.04", "sha256:bbb", true)
+	meta, err = prep(root, "ubuntu:24.04", "sha256:bbb", true)
 	if err != nil {
 		t.Fatalf("PrepareRootDisk reset: %v", err)
 	}
 	if meta.RebaseCount != 1 || meta.ImageDigest != "sha256:bbb" {
 		t.Fatalf("unexpected reset meta: %+v", meta)
 	}
-	if _, err := os.Stat(opaqueDir); !os.IsNotExist(err) {
-		t.Fatalf("expected upper/ to be wiped on reset, stat err=%v", err)
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	if strings.Join(names, ",") != strings.Join([]string{MetaDir, UpperDir, WorkDir}, ",") {
+		t.Fatalf("rootdisk entries after reset = %v", names)
+	}
+	if entries, err := os.ReadDir(filepath.Join(root, UpperDir)); err != nil || len(entries) != 0 {
+		t.Fatalf("upper not empty after reset: %v %v", entries, err)
 	}
 }
 
@@ -139,8 +191,23 @@ func TestPrepareRootDiskRejectsSymlinkEscape(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(root, UpperDir)); err != nil {
 		t.Fatalf("symlink upper: %v", err)
 	}
-	if _, err := PrepareRootDisk(root, "ubuntu:24.04", "sha256:aaa", false); err == nil {
+	if _, err := prep(root, "ubuntu:24.04", "sha256:aaa", false); err == nil {
 		t.Fatalf("expected symlink upper/ to be rejected by RESOLVE_NO_SYMLINKS")
+	}
+	for _, d := range []string{UpperDir, MetaDir, WorkDir} {
+		if err := os.RemoveAll(filepath.Join(root, d)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A symlinked .meta/ is rejected as well; nothing is written outside.
+	if err := os.Symlink(outside, filepath.Join(root, MetaDir)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prep(root, "ubuntu:24.04", "sha256:aaa", false); err == nil {
+		t.Fatal("expected symlink .meta/ to be rejected")
+	}
+	if entries, _ := os.ReadDir(outside); len(entries) != 0 {
+		t.Fatalf("files written outside rootdisk: %v", entries)
 	}
 }
 
@@ -195,8 +262,23 @@ func TestAssembleRootfsMountAndSymlinkDefense(t *testing.T) {
 		t.Fatalf("mount shm: %v", err)
 	}
 
+	// A mount on /var/cache later shadowed by a mount on /var: both are direct
+	// children of rootfs in mountinfo, but only /var is reachable.
+	if err := os.MkdirAll(filepath.Join(rootfs, "var/cache"), 0o755); err != nil {
+		t.Fatalf("mkdir var/cache: %v", err)
+	}
+	if err := unix.Mount("tmpfs", filepath.Join(rootfs, "var/cache"), "tmpfs", 0, "size=1m"); err != nil {
+		t.Fatalf("mount var/cache: %v", err)
+	}
+	if err := unix.Mount("tmpfs", filepath.Join(rootfs, "var"), "tmpfs", 0, "size=1m"); err != nil {
+		t.Fatalf("mount var: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(rootfs, "var/visible.txt"), []byte("var"), 0o644); err != nil {
+		t.Fatalf("write var/visible: %v", err)
+	}
+
 	hostHosts := filepath.Join(work, "host-hosts")
-	if err := os.WriteFile(hostHosts, []byte("127.0.0.1 devbox\n"), 0o644); err != nil {
+	if err := os.WriteFile(hostHosts, []byte("127.0.0.1 app\n"), 0o644); err != nil {
 		t.Fatalf("write host hosts: %v", err)
 	}
 	rootfsHosts := filepath.Join(rootfs, "etc/hosts")
@@ -208,7 +290,7 @@ func TestAssembleRootfsMountAndSymlinkDefense(t *testing.T) {
 	}
 
 	// Plant a malicious symlink in upper/etc/hosts -> /etc/shadow before mounting (AC-5).
-	if _, err := PrepareRootDisk(rootDisk, "ubuntu:24.04", "sha256:aaa", false); err != nil {
+	if _, err := prep(rootDisk, "ubuntu:24.04", "sha256:aaa", false); err != nil {
 		t.Fatalf("pre-prepare: %v", err)
 	}
 	if err := os.MkdirAll(filepath.Join(rootDisk, UpperDir, "etc"), 0o755); err != nil {
@@ -238,8 +320,11 @@ func TestAssembleRootfsMountAndSymlinkDefense(t *testing.T) {
 	if b, err := os.ReadFile(filepath.Join(rootfs, "persisted.txt")); err != nil || string(b) != "kept" {
 		t.Fatalf("persisted file mismatch: %q err=%v", string(b), err)
 	}
-	if b, err := os.ReadFile(filepath.Join(rootfs, "etc/hosts")); err != nil || strings.TrimSpace(string(b)) != "127.0.0.1 devbox" {
+	if b, err := os.ReadFile(filepath.Join(rootfs, "etc/hosts")); err != nil || strings.TrimSpace(string(b)) != "127.0.0.1 app" {
 		t.Fatalf("/etc/hosts mismatch: %q err=%v", string(b), err)
+	}
+	if b, err := os.ReadFile(filepath.Join(rootfs, "var/visible.txt")); err != nil || string(b) != "var" {
+		t.Fatalf("shadowing /var mount not moved: %q err=%v", string(b), err)
 	}
 	var shmStat unix.Statfs_t
 	if err := unix.Statfs(filepath.Join(rootfs, "dev/shm"), &shmStat); err != nil {
@@ -308,7 +393,7 @@ func TestAdversarialSymlinkAndDeepResetDefense(t *testing.T) {
 		if err := os.Symlink(filepath.Join(outside, "config.json"), filepath.Join(bundle, "config.json")); err != nil {
 			t.Fatalf("symlink config.json: %v", err)
 		}
-		if _, err := resolveBundleRootfs(bundle); err == nil {
+		if _, _, _, err := resolveBundleConfig(bundle); err == nil {
 			t.Fatal("expected symlinked config.json to be rejected")
 		}
 
@@ -316,7 +401,7 @@ func TestAdversarialSymlinkAndDeepResetDefense(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(bundle2, "config.json"), []byte(`{"root":{"path":"../../etc"}}`), 0o644); err != nil {
 			t.Fatalf("write escaping config: %v", err)
 		}
-		if _, err := resolveBundleRootfs(bundle2); err == nil {
+		if _, _, _, err := resolveBundleConfig(bundle2); err == nil {
 			t.Fatal("expected relative root.path escape to be rejected")
 		}
 	})
@@ -324,24 +409,218 @@ func TestAdversarialSymlinkAndDeepResetDefense(t *testing.T) {
 	t.Run("reset handles deep directory tree without FD exhaustion", func(t *testing.T) {
 		root := filepath.Join(t.TempDir(), "rootdisk")
 		mountTmpfs(t, root)
-		if _, err := PrepareRootDisk(root, "ubuntu:24.04", "sha256:aaa", false); err != nil {
+		if _, err := prep(root, "ubuntu:24.04", "sha256:aaa", false); err != nil {
 			t.Fatalf("PrepareRootDisk: %v", err)
 		}
-		cur := filepath.Join(root, UpperDir)
-		for range 80 {
-			cur = filepath.Join(cur, "d")
-		}
-		if err := os.MkdirAll(cur, 0o755); err != nil {
-			t.Fatalf("mkdir deep tree: %v", err)
-		}
-		if err := os.WriteFile(filepath.Join(cur, "leaf.txt"), []byte("x"), 0o644); err != nil {
-			t.Fatalf("write leaf: %v", err)
-		}
-		if _, err := PrepareRootDisk(root, "ubuntu:24.04", "sha256:bbb", true); err != nil {
+		makeDeepTree(t, filepath.Join(root, UpperDir), 300)
+		before := openFDCount(t)
+		if _, err := prep(root, "ubuntu:24.04", "sha256:bbb", true); err != nil {
 			t.Fatalf("PrepareRootDisk deep reset: %v", err)
 		}
 		if _, err := os.Stat(filepath.Join(root, UpperDir, "d")); !os.IsNotExist(err) {
 			t.Fatalf("expected deep upper/d to be removed, err=%v", err)
+		}
+		if after := openFDCount(t); after != before {
+			t.Fatalf("FD leak: %d open before, %d after", before, after)
+		}
+	})
+}
+
+// makeDeepTree builds depth nested "d" directories under dir, each holding two
+// files, a 0000 subdirectory, and a symlink pointing outside.
+func makeDeepTree(t *testing.T, dir string, depth int) {
+	t.Helper()
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range depth {
+		for _, f := range []string{"a", "b"} {
+			ffd, err := unix.Openat(fd, f, unix.O_CREAT|unix.O_WRONLY|unix.O_CLOEXEC, 0o644)
+			if err != nil {
+				t.Fatalf("create level %d: %v", i, err)
+			}
+			_, _ = unix.Write(ffd, []byte("xy"))
+			_ = unix.Close(ffd)
+		}
+		if err := unix.Mkdirat(fd, "locked", 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Symlinkat("/etc", fd, "sym"); err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Mkdirat(fd, "d", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		next, err := unix.Openat(fd, "d", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		_ = unix.Close(fd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fd = next
+	}
+	_ = unix.Close(fd)
+}
+
+func TestDirectoryEngine(t *testing.T) {
+	requireRoot(t)
+
+	t.Run("walkTreeAt visits every entry of deep and wide trees once", func(t *testing.T) {
+		root := t.TempDir()
+		mountTmpfs(t, root)
+		const depth = 100
+		makeDeepTree(t, root, depth)
+		// A wide directory spanning many getdents64 batches.
+		wide := filepath.Join(root, "wide")
+		if err := os.Mkdir(wide, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		const width = 3000
+		for i := range width {
+			if err := os.WriteFile(filepath.Join(wide, fmt.Sprintf("file-with-a-longish-name-%05d", i)), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		rootFD, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = unix.Close(rootFD) }()
+		before := openFDCount(t)
+		counts := map[uint8]int{}
+		seen := map[string]int{}
+		var entered int
+		err = walkTreeAt(rootFD, func(_ int, name string, typ uint8) error {
+			counts[typ]++
+			seen[name]++
+			return nil
+		}, func(int) error { entered++; return nil })
+		if err != nil {
+			t.Fatalf("walkTreeAt: %v", err)
+		}
+		// Per level: a, b (reg), locked, d (dir), sym (lnk); plus wide/ and its files.
+		if counts[unix.DT_REG] != 2*depth+width || counts[unix.DT_DIR] != 2*depth+1 || counts[unix.DT_LNK] != depth {
+			t.Fatalf("walk counts = %v", counts)
+		}
+		if entered != 2*depth+1 {
+			t.Fatalf("entered %d directories, want %d", entered, 2*depth+1)
+		}
+		if seen["file-with-a-longish-name-02999"] != 1 || seen["a"] != depth {
+			t.Fatalf("unexpected visit multiplicity: %d %d", seen["file-with-a-longish-name-02999"], seen["a"])
+		}
+		if after := openFDCount(t); after != before {
+			t.Fatalf("FD leak: %d before, %d after", before, after)
+		}
+	})
+
+	t.Run("removeTreeAt honors the cleanup budget and resumes", func(t *testing.T) {
+		root := t.TempDir()
+		mountTmpfs(t, root)
+		trash := filepath.Join(root, "trash")
+		if err := os.Mkdir(trash, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for i := range 2000 {
+			if err := os.WriteFile(filepath.Join(trash, fmt.Sprintf("f%05d", i)), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		makeDeepTree(t, trash, 50)
+		rootFD, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = unix.Close(rootFD) }()
+
+		// An expired deadline stops early and leaves the remainder.
+		if err := removeTreeAt(rootFD, "trash", time.Now().Add(-time.Second)); !errors.Is(err, errCleanupBudget) {
+			t.Fatalf("expired budget: err = %v, want errCleanupBudget", err)
+		}
+		if _, err := os.Lstat(trash); err != nil {
+			t.Fatalf("trash removed despite expired budget: %v", err)
+		}
+		// Unlimited budget finishes the job.
+		if err := removeTreeAt(rootFD, "trash", time.Time{}); err != nil {
+			t.Fatalf("removeTreeAt: %v", err)
+		}
+		if _, err := os.Lstat(trash); !os.IsNotExist(err) {
+			t.Fatalf("trash still present: %v", err)
+		}
+		// Missing entries and plain files are handled.
+		if err := removeTreeAt(rootFD, "missing", time.Time{}); err != nil {
+			t.Fatalf("removeTreeAt missing: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "plain"), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("/etc", filepath.Join(root, "link")); err != nil {
+			t.Fatal(err)
+		}
+		for _, n := range []string{"plain", "link"} {
+			if err := removeTreeAt(rootFD, n, time.Time{}); err != nil {
+				t.Fatalf("removeTreeAt %s: %v", n, err)
+			}
+		}
+		if _, err := os.Stat("/etc/hostname"); err != nil && !os.IsNotExist(err) {
+			t.Fatalf("symlink target affected: %v", err)
+		}
+	})
+
+	t.Run("budget-limited reset leaves trash for later sweeps", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "rootdisk")
+		mountTmpfs(t, root)
+		if _, err := prep(root, "ubuntu:24.04", "sha256:aaa", false); err != nil {
+			t.Fatal(err)
+		}
+		for i := range 3000 {
+			if err := os.WriteFile(filepath.Join(root, UpperDir, fmt.Sprintf("f%05d", i)), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		meta, err := PrepareRootDisk(root, PrepareOptions{ImageRef: "ubuntu:24.04", ImageDigest: "sha256:bbb", Reset: true, CleanupBudget: time.Nanosecond})
+		if err != nil {
+			t.Fatalf("budgeted reset: %v", err)
+		}
+		if meta.RebaseCount != 1 {
+			t.Fatalf("meta = %+v", meta)
+		}
+		rep, err := InspectRootDisk(root, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.ResetTrash == 0 || rep.UpperFiles != 0 {
+			t.Fatalf("expected leftover trash and empty upper, got %+v", rep)
+		}
+		if _, err := prep(root, "ubuntu:24.04", "sha256:bbb", false); err != nil {
+			t.Fatal(err)
+		}
+		if rep, _ := InspectRootDisk(root, ""); rep.ResetTrash != 0 {
+			t.Fatalf("trash not swept by unlimited prepare: %+v", rep)
+		}
+	})
+
+	t.Run("writeAtomicFileAt never follows a planted symlink", func(t *testing.T) {
+		dir := t.TempDir()
+		victim := filepath.Join(t.TempDir(), "victim")
+		if err := os.WriteFile(victim, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(victim, filepath.Join(dir, "f")); err != nil {
+			t.Fatal(err)
+		}
+		dfd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = unix.Close(dfd) }()
+		if err := writeAtomicFileAt(dfd, "f", []byte("new"), 0o600); err != nil {
+			t.Fatalf("writeAtomicFileAt: %v", err)
+		}
+		if b, _ := os.ReadFile(victim); string(b) != "keep" {
+			t.Fatal("wrote through symlink")
+		}
+		if b, err := readFileAt(dfd, "f", 16); err != nil || string(b) != "new" {
+			t.Fatalf("readFileAt = %q %v", b, err)
 		}
 	})
 }
@@ -353,15 +632,13 @@ func TestPrepareRootDiskResetGenerationAndMismatchPolicies(t *testing.T) {
 		root := filepath.Join(t.TempDir(), "rootdisk")
 		mountTmpfs(t, root)
 
-		meta, err := PrepareRootDiskWithOptions(root, PrepareOptions{
+		meta, err := PrepareRootDisk(root, PrepareOptions{
 			ImageRef:        "ubuntu:24.04",
 			ImageDigest:     "sha256:aaa",
 			ResetGeneration: "gen-1",
-			OwnerUID:        -1,
-			OwnerGID:        -1,
 		})
 		if err != nil {
-			t.Fatalf("PrepareRootDiskWithOptions initial: %v", err)
+			t.Fatalf("PrepareRootDisk initial: %v", err)
 		}
 		if meta.ResetGeneration != "gen-1" || meta.RebaseCount != 0 {
 			t.Fatalf("unexpected initial meta: %+v", meta)
@@ -373,15 +650,13 @@ func TestPrepareRootDiskResetGenerationAndMismatchPolicies(t *testing.T) {
 		}
 
 		// Same generation preserves upper/ and does not bump RebaseCount.
-		meta, err = PrepareRootDiskWithOptions(root, PrepareOptions{
+		meta, err = PrepareRootDisk(root, PrepareOptions{
 			ImageRef:        "ubuntu:24.04",
 			ImageDigest:     "sha256:aaa",
 			ResetGeneration: "gen-1",
-			OwnerUID:        -1,
-			OwnerGID:        -1,
 		})
 		if err != nil {
-			t.Fatalf("PrepareRootDiskWithOptions matching gen: %v", err)
+			t.Fatalf("PrepareRootDisk matching gen: %v", err)
 		}
 		if meta.RebaseCount != 0 || meta.ResetGeneration != "gen-1" {
 			t.Fatalf("unexpected meta after matching gen: %+v", meta)
@@ -391,15 +666,13 @@ func TestPrepareRootDiskResetGenerationAndMismatchPolicies(t *testing.T) {
 		}
 
 		// New generation triggers atomic reset and bumps RebaseCount.
-		meta, err = PrepareRootDiskWithOptions(root, PrepareOptions{
+		meta, err = PrepareRootDisk(root, PrepareOptions{
 			ImageRef:        "ubuntu:24.04",
 			ImageDigest:     "sha256:aaa",
 			ResetGeneration: "gen-2",
-			OwnerUID:        -1,
-			OwnerGID:        -1,
 		})
 		if err != nil {
-			t.Fatalf("PrepareRootDiskWithOptions new gen: %v", err)
+			t.Fatalf("PrepareRootDisk new gen: %v", err)
 		}
 		if meta.RebaseCount != 1 || meta.ResetGeneration != "gen-2" {
 			t.Fatalf("unexpected meta after new gen: %+v", meta)
@@ -420,15 +693,13 @@ func TestPrepareRootDiskResetGenerationAndMismatchPolicies(t *testing.T) {
 			t.Fatalf("write orphan: %v", err)
 		}
 
-		meta, err := PrepareRootDiskWithOptions(root, PrepareOptions{
+		meta, err := PrepareRootDisk(root, PrepareOptions{
 			ImageRef:        "ubuntu:24.04",
 			ImageDigest:     "sha256:aaa",
 			ResetGeneration: "gen-init",
-			OwnerUID:        -1,
-			OwnerGID:        -1,
 		})
 		if err != nil {
-			t.Fatalf("PrepareRootDiskWithOptions orphan reset: %v", err)
+			t.Fatalf("PrepareRootDisk orphan reset: %v", err)
 		}
 		if meta.RebaseCount != 1 || meta.ResetGeneration != "gen-init" {
 			t.Fatalf("unexpected meta: %+v", meta)
@@ -442,50 +713,37 @@ func TestPrepareRootDiskResetGenerationAndMismatchPolicies(t *testing.T) {
 		root := filepath.Join(t.TempDir(), "rootdisk")
 		mountTmpfs(t, root)
 
-		if _, err := PrepareRootDiskWithOptions(root, PrepareOptions{
+		if _, err := PrepareRootDisk(root, PrepareOptions{
 			ImageRef:    "ubuntu:24.04",
 			ImageDigest: "sha256:aaa",
-			OwnerUID:    -1,
-			OwnerGID:    -1,
 		}); err != nil {
-			t.Fatalf("PrepareRootDiskWithOptions initial: %v", err)
+			t.Fatalf("PrepareRootDisk initial: %v", err)
 		}
 
 		dataFile := filepath.Join(root, UpperDir, "data.txt")
 		if err := os.WriteFile(dataFile, []byte("state"), 0o644); err != nil {
 			t.Fatalf("write data file: %v", err)
 		}
-		opaqueDir := filepath.Join(root, UpperDir, "opaque")
-		if err := os.MkdirAll(opaqueDir, 0o755); err != nil {
-			t.Fatalf("mkdir opaque: %v", err)
-		}
-		if err := unix.Setxattr(opaqueDir, xattrTrustedOpaque, []byte("y"), 0); err != nil {
-			t.Fatalf("set trusted xattr: %v", err)
-		}
-		// Simulate pre-userxattr metadata so "allow" exercises migration too.
-		legacyMeta := `{"imageRef":"ubuntu:24.04","imageDigest":"sha256:aaa","resetGeneration":"gen-1"}`
-		if err := os.WriteFile(filepath.Join(root, MetaDir, BaseImageFile), []byte(legacyMeta), 0o600); err != nil {
-			t.Fatalf("write legacy meta: %v", err)
+		// Metadata without xattrNamespace (written by older releases) is accepted.
+		oldMeta := `{"imageRef":"ubuntu:24.04","imageDigest":"sha256:aaa","resetGeneration":"gen-1"}`
+		if err := os.WriteFile(filepath.Join(root, MetaDir, BaseImageFile), []byte(oldMeta), 0o600); err != nil {
+			t.Fatalf("write meta: %v", err)
 		}
 
 		// Invalid policy rejected.
-		if _, err := PrepareRootDiskWithOptions(root, PrepareOptions{
+		if _, err := PrepareRootDisk(root, PrepareOptions{
 			ImageRef:         "ubuntu:24.04",
 			ImageDigest:      "sha256:bbb",
 			OnDigestMismatch: "ignore",
-			OwnerUID:         -1,
-			OwnerGID:         -1,
 		}); err == nil {
 			t.Fatal("expected invalid OnDigestMismatch error")
 		}
 
 		// Explicit "fail" rejects mismatch and preserves data.
-		if _, err := PrepareRootDiskWithOptions(root, PrepareOptions{
+		if _, err := PrepareRootDisk(root, PrepareOptions{
 			ImageRef:         "ubuntu:24.04",
 			ImageDigest:      "sha256:bbb",
 			OnDigestMismatch: DigestMismatchFail,
-			OwnerUID:         -1,
-			OwnerGID:         -1,
 		}); err == nil {
 			t.Fatal("expected fail on digest mismatch")
 		}
@@ -493,17 +751,15 @@ func TestPrepareRootDiskResetGenerationAndMismatchPolicies(t *testing.T) {
 			t.Fatalf("expected data file preserved on fail: %v", err)
 		}
 
-		// "allow" preserves upper/, migrates trusted->user xattrs, and updates meta.
-		meta, err := PrepareRootDiskWithOptions(root, PrepareOptions{
+		// "allow" preserves upper/ and updates meta.
+		meta, err := PrepareRootDisk(root, PrepareOptions{
 			ImageRef:         "ubuntu:24.04-v2",
 			ImageDigest:      "sha256:bbb",
 			ResetGeneration:  "gen-1",
 			OnDigestMismatch: DigestMismatchAllow,
-			OwnerUID:         -1,
-			OwnerGID:         -1,
 		})
 		if err != nil {
-			t.Fatalf("PrepareRootDiskWithOptions allow: %v", err)
+			t.Fatalf("PrepareRootDisk allow: %v", err)
 		}
 		if meta.ImageRef != "ubuntu:24.04-v2" || meta.ImageDigest != "sha256:bbb" ||
 			meta.RebaseCount != 1 || meta.ResetGeneration != "gen-1" ||
@@ -513,22 +769,16 @@ func TestPrepareRootDiskResetGenerationAndMismatchPolicies(t *testing.T) {
 		if b, err := os.ReadFile(dataFile); err != nil || string(b) != "state" {
 			t.Fatalf("expected data file preserved on allow, got %q err=%v", string(b), err)
 		}
-		buf := make([]byte, 16)
-		if n, err := unix.Getxattr(opaqueDir, xattrUserOpaque, buf); err != nil || string(buf[:n]) != "y" {
-			t.Fatalf("expected migrated user.overlay.opaque=y, got %q err=%v", string(buf[:n]), err)
-		}
 
 		// "reset" wipes upper/, bumps RebaseCount, and pins new digest.
-		meta, err = PrepareRootDiskWithOptions(root, PrepareOptions{
+		meta, err = PrepareRootDisk(root, PrepareOptions{
 			ImageRef:         "alpine:3.20",
 			ImageDigest:      "sha256:ccc",
 			ResetGeneration:  "gen-1",
 			OnDigestMismatch: DigestMismatchReset,
-			OwnerUID:         -1,
-			OwnerGID:         -1,
 		})
 		if err != nil {
-			t.Fatalf("PrepareRootDiskWithOptions reset: %v", err)
+			t.Fatalf("PrepareRootDisk reset: %v", err)
 		}
 		if meta.ImageRef != "alpine:3.20" || meta.ImageDigest != "sha256:ccc" ||
 			meta.RebaseCount != 2 || meta.ResetGeneration != "gen-1" {
@@ -547,11 +797,9 @@ func TestPrepareRootDiskCrashSafeSweepAndSubdirIsolation(t *testing.T) {
 		root := filepath.Join(t.TempDir(), "rootdisk")
 		mountTmpfs(t, root)
 
-		if _, err := PrepareRootDiskWithOptions(root, PrepareOptions{
+		if _, err := PrepareRootDisk(root, PrepareOptions{
 			ImageRef:    "ubuntu:24.04",
 			ImageDigest: "sha256:aaa",
-			OwnerUID:    -1,
-			OwnerGID:    -1,
 		}); err != nil {
 			t.Fatalf("initial prepare: %v", err)
 		}
@@ -571,11 +819,9 @@ func TestPrepareRootDiskCrashSafeSweepAndSubdirIsolation(t *testing.T) {
 			t.Fatalf("chmod stale trash locked: %v", err)
 		}
 
-		if _, err := PrepareRootDiskWithOptions(root, PrepareOptions{
+		if _, err := PrepareRootDisk(root, PrepareOptions{
 			ImageRef:    "ubuntu:24.04",
 			ImageDigest: "sha256:aaa",
-			OwnerUID:    -1,
-			OwnerGID:    -1,
 		}); err != nil {
 			t.Fatalf("prepare sweep: %v", err)
 		}
@@ -590,12 +836,10 @@ func TestPrepareRootDiskCrashSafeSweepAndSubdirIsolation(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(root, UpperDir, "live.txt"), []byte("live"), 0o644); err != nil {
 			t.Fatalf("write live file: %v", err)
 		}
-		if _, err := PrepareRootDiskWithOptions(root, PrepareOptions{
+		if _, err := PrepareRootDisk(root, PrepareOptions{
 			ImageRef:    "ubuntu:24.04",
 			ImageDigest: "sha256:bbb",
 			Reset:       true,
-			OwnerUID:    -1,
-			OwnerGID:    -1,
 		}); err != nil {
 			t.Fatalf("atomic reset: %v", err)
 		}
@@ -615,21 +859,17 @@ func TestPrepareRootDiskCrashSafeSweepAndSubdirIsolation(t *testing.T) {
 		mountTmpfs(t, root)
 		outside := t.TempDir()
 
-		if _, err := PrepareRootDiskWithOptions(root, PrepareOptions{
+		if _, err := PrepareRootDisk(root, PrepareOptions{
 			SubDir:      "team/app-a",
 			ImageRef:    "ubuntu:24.04",
 			ImageDigest: "sha256:aaa",
-			OwnerUID:    -1,
-			OwnerGID:    -1,
 		}); err != nil {
 			t.Fatalf("prepare app-a: %v", err)
 		}
-		if _, err := PrepareRootDiskWithOptions(root, PrepareOptions{
+		if _, err := PrepareRootDisk(root, PrepareOptions{
 			SubDir:      "team/app-b",
 			ImageRef:    "alpine:3.20",
 			ImageDigest: "sha256:bbb",
-			OwnerUID:    -1,
-			OwnerGID:    -1,
 		}); err != nil {
 			t.Fatalf("prepare app-b: %v", err)
 		}
@@ -644,13 +884,11 @@ func TestPrepareRootDiskCrashSafeSweepAndSubdirIsolation(t *testing.T) {
 		}
 
 		// Resetting app-a leaves app-b untouched.
-		if _, err := PrepareRootDiskWithOptions(root, PrepareOptions{
+		if _, err := PrepareRootDisk(root, PrepareOptions{
 			SubDir:      "team/app-a",
 			ImageRef:    "ubuntu:24.04",
 			ImageDigest: "sha256:aaa2",
 			Reset:       true,
-			OwnerUID:    -1,
-			OwnerGID:    -1,
 		}); err != nil {
 			t.Fatalf("reset app-a: %v", err)
 		}
@@ -665,12 +903,10 @@ func TestPrepareRootDiskCrashSafeSweepAndSubdirIsolation(t *testing.T) {
 		if err := os.Symlink(outside, filepath.Join(root, "team/evil")); err != nil {
 			t.Fatalf("symlink evil subdir: %v", err)
 		}
-		if _, err := PrepareRootDiskWithOptions(root, PrepareOptions{
+		if _, err := PrepareRootDisk(root, PrepareOptions{
 			SubDir:      "team/evil",
 			ImageRef:    "ubuntu:24.04",
 			ImageDigest: "sha256:aaa",
-			OwnerUID:    -1,
-			OwnerGID:    -1,
 		}); err == nil {
 			t.Fatal("expected symlinked subdir to be rejected")
 		}
@@ -702,7 +938,7 @@ func TestPrepareRootDiskOwnerChownAndOCIMappings(t *testing.T) {
 			t.Fatalf("got (%q, %d, %d), want (%q, 100000, 200000)", gotRootfs, uid, gid, rootfs)
 		}
 
-		// Host ID 0 or missing mappings return -1, -1.
+		// Host ID 0, missing, empty, or non-root-start mappings leave owners unchanged (0).
 		bundleHost := t.TempDir()
 		if err := os.MkdirAll(filepath.Join(bundleHost, "rootfs"), 0o755); err != nil {
 			t.Fatalf("mkdir rootfs: %v", err)
@@ -715,8 +951,41 @@ func TestPrepareRootDiskOwnerChownAndOCIMappings(t *testing.T) {
 		if err != nil {
 			t.Fatalf("resolveBundleConfig host: %v", err)
 		}
-		if uid != -1 || gid != -1 {
-			t.Fatalf("got (%d, %d), want (-1, -1)", uid, gid)
+		if uid != 0 || gid != 0 {
+			t.Fatalf("got (%d, %d), want (0, 0)", uid, gid)
+		}
+
+		for _, tc := range []struct {
+			m    []ociIDMapping
+			want int
+		}{
+			{[]ociIDMapping{{ContainerID: 0, HostID: 100000, Size: 0}}, 0},
+			{[]ociIDMapping{{ContainerID: 1, HostID: 100000, Size: 65536}}, 0},
+			{[]ociIDMapping{{ContainerID: 0, HostID: 1<<31 + 5, Size: 1}}, 0},
+			{[]ociIDMapping{{ContainerID: 1, HostID: 5, Size: 10}, {ContainerID: 0, HostID: 300000, Size: 1}}, 300000},
+		} {
+			if got := resolveMappedOwner(tc.m); got != tc.want {
+				t.Fatalf("resolveMappedOwner(%+v) = %d, want %d", tc.m, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("one-sided mapping chowns only that side", func(t *testing.T) {
+		requireRoot(t)
+		root := filepath.Join(t.TempDir(), "rootdisk")
+		mountTmpfs(t, root)
+		if _, err := PrepareRootDisk(root, PrepareOptions{SubDir: "u", OwnerUID: 123456}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := PrepareRootDisk(root, PrepareOptions{SubDir: "g", OwnerGID: 654321}); err != nil {
+			t.Fatal(err)
+		}
+		var st unix.Stat_t
+		if err := unix.Stat(filepath.Join(root, "u", UpperDir), &st); err != nil || st.Uid != 123456 || st.Gid != 0 {
+			t.Fatalf("uid-only owner = %d:%d (%v)", st.Uid, st.Gid, err)
+		}
+		if err := unix.Stat(filepath.Join(root, "g", UpperDir), &st); err != nil || st.Uid != 0 || st.Gid != 654321 {
+			t.Fatalf("gid-only owner = %d:%d (%v)", st.Uid, st.Gid, err)
 		}
 	})
 
@@ -732,13 +1001,13 @@ func TestPrepareRootDiskOwnerChownAndOCIMappings(t *testing.T) {
 		rootDisk := filepath.Join(work, "rootdisk")
 		mountTmpfs(t, rootDisk)
 
-		if _, err := PrepareRootDiskWithOptions(rootDisk, PrepareOptions{
+		if _, err := PrepareRootDisk(rootDisk, PrepareOptions{
 			ImageRef:    "ubuntu:24.04",
 			ImageDigest: "sha256:aaa",
 			OwnerUID:    100000,
 			OwnerGID:    200000,
 		}); err != nil {
-			t.Fatalf("PrepareRootDiskWithOptions chown: %v", err)
+			t.Fatalf("PrepareRootDisk chown: %v", err)
 		}
 		var st unix.Stat_t
 		if err := unix.Stat(filepath.Join(rootDisk, UpperDir), &st); err != nil {
@@ -857,6 +1126,33 @@ func TestAssembleRootfsLowerDirsSubDirAndVolatile(t *testing.T) {
 		t.Fatal("expected unsafe LowerDirs /etc to be rejected")
 	}
 
+	// Duplicate lowerdirs (same inode via a bind mount) and the rootdisk itself
+	// are rejected before the rootdisk is prepared, so no data can be reset.
+	extra0Alias := filepath.Join(work, "extra0-alias")
+	if err := os.MkdirAll(extra0Alias, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mount(extra0, extra0Alias, "", unix.MS_BIND, ""); err != nil {
+		t.Fatalf("bind extra0 alias: %v", err)
+	}
+	t.Cleanup(func() { _ = unix.Unmount(extra0Alias, unix.MNT_DETACH) })
+	for name, lowers := range map[string][]string{
+		"duplicate":   {extra0, extra0Alias},
+		"rootdisk":    {rootDisk},
+		"subdir path": {filepath.Join(rootDisk, "svc")},
+	} {
+		err := AssembleRootfs(bundle, rootfs, HookOptions{
+			RootDisk: rootDisk, SubDir: "svc", LowerDirs: lowers,
+			ImageRef: "ubuntu:24.04", ImageDigest: "sha256:aaa", Reset: true,
+		})
+		if err == nil {
+			t.Fatalf("%s lowerdirs accepted", name)
+		}
+	}
+	if entries, _ := os.ReadDir(rootDisk); len(entries) != 0 {
+		t.Fatalf("rootdisk touched by rejected assemblies: %v", entries)
+	}
+
 	if err := unix.Mount(rootfs, rootfs, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
 		t.Fatalf("bind mount rootfs: %v", err)
 	}
@@ -934,39 +1230,59 @@ func TestInspectRootDisk(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(root, MetaDir)); !os.IsNotExist(err) {
 			t.Fatalf("InspectRootDisk must not create %s/, stat err=%v", MetaDir, err)
 		}
+		if _, err := InspectRootDisk(root, "missing/sub"); err == nil {
+			t.Fatal("expected missing subdir error")
+		}
+		if _, err := os.Stat(filepath.Join(root, "missing")); !os.IsNotExist(err) {
+			t.Fatalf("InspectRootDisk created subdir: %v", err)
+		}
 	})
 
 	t.Run("counts files dirs whiteouts bytes and xattrs in subdir", func(t *testing.T) {
 		root := filepath.Join(t.TempDir(), "rootdisk")
 		mountTmpfs(t, root)
 
-		if _, err := PrepareRootDiskWithOptions(root, PrepareOptions{
-			SubDir:          "devbox",
+		if _, err := PrepareRootDisk(root, PrepareOptions{
+			SubDir:          "workspace",
 			ImageRef:        "ubuntu:24.04",
 			ImageDigest:     "sha256:aaa",
 			ResetGeneration: "g1",
-			OwnerUID:        -1,
-			OwnerGID:        -1,
 		}); err != nil {
 			t.Fatalf("prepare subdir: %v", err)
 		}
 
-		upper := filepath.Join(root, "devbox", UpperDir)
+		upper := filepath.Join(root, "workspace", UpperDir)
 		dir1 := filepath.Join(upper, "dir1")
 		sub := filepath.Join(dir1, "sub")
 		if err := os.MkdirAll(sub, 0o755); err != nil {
 			t.Fatalf("mkdir sub: %v", err)
 		}
-		if err := unix.Setxattr(dir1, xattrUserOpaque, []byte("y"), 0); err != nil {
+		if err := unix.Setxattr(dir1, "user.overlay.opaque", []byte("y"), 0); err != nil {
 			t.Fatalf("set user opaque: %v", err)
 		}
-		if err := unix.Setxattr(sub, xattrTrustedOpaque, []byte("y"), 0); err != nil {
-			t.Fatalf("set trusted opaque: %v", err)
+		if err := unix.Setxattr(sub, "user.overlay.redirect", []byte("/x"), 0); err != nil {
+			t.Fatalf("set user redirect: %v", err)
+		}
+		// Unrelated user xattrs are not counted.
+		if err := unix.Setxattr(sub, "user.other", []byte("1"), 0); err != nil {
+			t.Fatalf("set user.other: %v", err)
+		}
+		// A zero-byte xattr whiteout file.
+		xwh := filepath.Join(dir1, "xwh")
+		if err := os.WriteFile(xwh, nil, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Setxattr(xwh, "user.overlay.whiteout", nil, 0); err != nil {
+			t.Fatalf("set user whiteout: %v", err)
+		}
+		if err := os.MkdirAll(filepath.Join(root, "workspace", ".reset-trash-1.1.upper"), 0o700); err != nil {
+			t.Fatal(err)
 		}
 		f1 := filepath.Join(dir1, "file1.bin")
 		if err := os.WriteFile(f1, []byte("hello"), 0o644); err != nil {
 			t.Fatalf("write file1: %v", err)
 		}
+		// Xattrs on non-empty regular files are irrelevant to OverlayFS and skipped.
 		if err := unix.Setxattr(f1, "user.overlay.redirect", []byte("orig"), 0); err != nil {
 			t.Fatalf("set user redirect: %v", err)
 		}
@@ -980,7 +1296,7 @@ func TestInspectRootDisk(t *testing.T) {
 			t.Fatalf("symlink inside upper: %v", err)
 		}
 
-		rep, err := InspectRootDisk(root, "devbox")
+		rep, err := InspectRootDisk(root, "workspace")
 		if err != nil {
 			t.Fatalf("InspectRootDisk subdir: %v", err)
 		}
@@ -988,8 +1304,8 @@ func TestInspectRootDisk(t *testing.T) {
 			t.Fatalf("unexpected meta in report: %+v", rep)
 		}
 		if !rep.UpperExists || !rep.WorkExists ||
-			rep.UpperDirs != 2 || rep.UpperFiles != 2 || rep.UpperWhiteouts != 1 ||
-			rep.UpperBytes != 15 || rep.UserOverlayXattrs != 2 || rep.TrustedOverlayXattrs != 1 {
+			rep.UpperDirs != 2 || rep.UpperFiles != 3 || rep.UpperWhiteouts != 2 ||
+			rep.UpperBytes != 15 || rep.UserOverlayXattrs != 3 || rep.ResetTrash != 1 {
 			t.Fatalf("unexpected inspect counts: %+v", rep)
 		}
 	})
@@ -1117,8 +1433,8 @@ func TestClassifyOverlayMountErrorAndSubDirValidation(t *testing.T) {
 	}
 
 	for _, valid := range []string{"app", "team/app", "a/b/c-1_2"} {
-		if err := validateSubDirPath(valid); err != nil {
-			t.Fatalf("validateSubDirPath(%q) rejected valid subdir: %v", valid, err)
+		if err := ValidateSubDir(valid); err != nil {
+			t.Fatalf("ValidateSubDir(%q) rejected valid subdir: %v", valid, err)
 		}
 	}
 	for _, invalid := range []string{
@@ -1126,8 +1442,8 @@ func TestClassifyOverlayMountErrorAndSubDirValidation(t *testing.T) {
 		"a/../b", "a/./b", "a//b", "a,b", `a\b`, "a:b", "a\nb", "a\x00b",
 		strings.Repeat("a", 257),
 	} {
-		if err := validateSubDirPath(invalid); err == nil {
-			t.Fatalf("validateSubDirPath(%q) accepted invalid subdir", invalid)
+		if err := ValidateSubDir(invalid); err == nil {
+			t.Fatalf("ValidateSubDir(%q) accepted invalid subdir", invalid)
 		}
 	}
 

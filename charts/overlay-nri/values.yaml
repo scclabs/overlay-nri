@@ -15,7 +15,13 @@ hookInstallPath: /opt/overlay-nri/bin/overlay-nri
 pluginName: overlay-nri
 pluginIdx: "10"
 
-# Timeout applied to the injected OCI CreateContainer hook.
+# Pod annotation key prefix (a DNS subdomain followed by "/"). Opt-in keys are
+# <annotationPrefix>mount.<container>, <annotationPrefix>reset.<container>, ...
+annotationPrefix: "overlay.nri.scclabs.dev/"
+
+# Timeout applied to the injected OCI CreateContainer hook, rounded up to whole
+# seconds (0 disables it, max 1h). Reset-trash cleanup inside the hook is bounded
+# by min(hookTimeout/2, 5s); leftovers are reclaimed by later container starts.
 hookTimeout: "30s"
 
 # Inject OVERLAY_NRI_ACTIVE=1 into containers handled by overlay-nri.

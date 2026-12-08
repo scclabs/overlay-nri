@@ -29,299 +29,154 @@ import (
 )
 
 var (
-	userOverlayXattrPrefix    = []byte("user.overlay.")
-	trustedOverlayXattrPrefix = []byte("trusted.overlay.")
+	userOverlayXattrPrefix = []byte("user.overlay.")
+	userOverlayWhiteout    = []byte("user.overlay.whiteout")
 )
 
-// InspectRootDisk inspects a persistent rootdisk (or subdir beneath it) strictly
-// read-only using openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS) and an O(1) FD
-// iterative BFS traversal of upper/.
+// InspectRootDisk inspects a persistent rootdisk (or subdir beneath it)
+// strictly read-only. It streams upper/ with getdents64 using O(1) memory and
+// a bounded number of descriptors, stats only what it reports, and reads
+// xattrs only where OverlayFS can store them under the fixed mount options
+// (metacopy=off, index=off, redirect_dir=nofollow, userxattr): directories
+// (opaque/redirect) and zero-byte regular files (xattr whiteouts).
 func InspectRootDisk(rootDisk, subDir string) (InspectReport, error) {
 	if err := validateRootDiskHostPath(rootDisk); err != nil {
 		return InspectReport{}, fmt.Errorf("invalid rootdisk path %q: %w", rootDisk, err)
 	}
 	if subDir != "" {
-		if err := validateSubDirPath(subDir); err != nil {
+		if err := ValidateSubDir(subDir); err != nil {
 			return InspectReport{}, fmt.Errorf("invalid subdir %q: %w", subDir, err)
 		}
 	}
+	report := InspectReport{RootDisk: cleanAbsPath(rootDisk), SubDir: subDir}
 
-	cleanRoot := cleanAbsPath(rootDisk)
-	report := InspectReport{
-		RootDisk: cleanRoot,
-		SubDir:   subDir,
-	}
-
-	rootFD, err := unix.Open(cleanRoot, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return InspectReport{}, fmt.Errorf("open rootdisk %s: %w", cleanRoot, err)
-	}
-	defer func() { _ = unix.Close(rootFD) }()
-
-	targetFD, closeTarget, err := openTargetDirReadOnlyAt(rootFD, subDir)
+	targetFD, err := openTargetDir(rootDisk, subDir, false)
 	if err != nil {
 		return InspectReport{}, err
 	}
-	defer closeTarget()
+	defer func() { _ = unix.Close(targetFD) }()
 
-	metaFD, err := openRealDirAt(targetFD, MetaDir)
-	if err != nil {
-		if !errors.Is(err, unix.ENOENT) {
-			return InspectReport{}, fmt.Errorf("open %s: %w", MetaDir, err)
-		}
-	} else {
+	if metaFD, err := openRealDirAt(targetFD, MetaDir); err == nil {
 		meta, readErr := readBaseImageMetaAt(metaFD)
 		_ = unix.Close(metaFD)
-		if readErr != nil {
-			if !errors.Is(readErr, os.ErrNotExist) {
-				return InspectReport{}, readErr
-			}
-		} else {
-			report.MetaPresent = true
-			report.Meta = meta
+		switch {
+		case readErr == nil:
+			report.MetaPresent, report.Meta = true, meta
+		case !errors.Is(readErr, os.ErrNotExist):
+			return InspectReport{}, readErr
 		}
+	} else if !errors.Is(err, unix.ENOENT) {
+		return InspectReport{}, fmt.Errorf("open %s: %w", MetaDir, err)
 	}
 
-	workFD, err := openRealDirAt(targetFD, WorkDir)
-	if err != nil {
-		if !errors.Is(err, unix.ENOENT) {
-			return InspectReport{}, fmt.Errorf("open %s: %w", WorkDir, err)
-		}
-	} else {
+	if workFD, err := openRealDirAt(targetFD, WorkDir); err == nil {
 		report.WorkExists = true
 		_ = unix.Close(workFD)
+	} else if !errors.Is(err, unix.ENOENT) {
+		return InspectReport{}, fmt.Errorf("open %s: %w", WorkDir, err)
+	}
+
+	var buf [4096]byte
+	if err := forEachDirent(targetFD, buf[:], 0, func(name string, _ uint8, _ int64) (bool, error) {
+		if strings.HasPrefix(name, resetTrashPrefix) {
+			report.ResetTrash++
+		}
+		return false, nil
+	}); err != nil {
+		return InspectReport{}, fmt.Errorf("list rootdisk: %w", err)
 	}
 
 	upperFD, err := openRealDirAt(targetFD, UpperDir)
+	if errors.Is(err, unix.ENOENT) {
+		return report, nil
+	}
 	if err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return report, nil
-		}
 		return InspectReport{}, fmt.Errorf("open %s: %w", UpperDir, err)
 	}
 	defer func() { _ = unix.Close(upperFD) }()
 	report.UpperExists = true
 
-	if err := walkUpperInspectAt(upperFD, &report); err != nil {
-		return InspectReport{}, err
+	xbuf := make([]byte, 1024)
+	visit := func(dirFD int, name string, typ uint8) error {
+		switch typ {
+		case unix.DT_DIR:
+			report.UpperDirs++
+		case unix.DT_REG:
+			var st unix.Stat_t
+			if err := unix.Fstatat(dirFD, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+				return ignoreENOENT(err)
+			}
+			report.UpperFiles++
+			report.UpperBytes += st.Size
+			if st.Size != 0 {
+				return nil
+			}
+			n, whiteout, err := zeroSizeFileXattrs(dirFD, name, &xbuf)
+			if err != nil {
+				return fmt.Errorf("listxattr %s: %w", name, err)
+			}
+			report.UserOverlayXattrs += n
+			if whiteout {
+				report.UpperWhiteouts++
+			}
+		case unix.DT_CHR:
+			var st unix.Stat_t
+			if err := unix.Fstatat(dirFD, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+				return ignoreENOENT(err)
+			}
+			if st.Rdev == 0 {
+				report.UpperWhiteouts++
+			}
+		}
+		return nil
+	}
+	enter := func(fd int) error {
+		n, _, err := countOverlayXattrs(&xbuf, func(dest []byte) (int, error) { return unix.Flistxattr(fd, dest) })
+		report.UserOverlayXattrs += n
+		return err
+	}
+	if err := walkTreeAt(upperFD, visit, enter); err != nil {
+		return InspectReport{}, fmt.Errorf("walk %s: %w", UpperDir, err)
 	}
 	return report, nil
 }
 
-func openTargetDirReadOnlyAt(rootFD int, subDir string) (int, func(), error) {
-	if subDir == "" {
-		return rootFD, func() {}, nil
-	}
-	curFD := rootFD
-	for seg := range strings.SplitSeq(subDir, "/") {
-		nextFD, err := openRealDirAt(curFD, seg)
-		if curFD != rootFD {
-			_ = unix.Close(curFD)
-		}
-		if err != nil {
-			return -1, func() {}, fmt.Errorf("open subdir %q segment %q: %w", subDir, seg, err)
-		}
-		curFD = nextFD
-	}
-	return curFD, func() { _ = unix.Close(curFD) }, nil
-}
-
-func walkUpperInspectAt(upperFD int, report *InspectReport) error {
-	xattrBuf := make([]byte, 1024)
-	queue := []string{""}
-
-	for i := 0; i < len(queue); i++ {
-		rel := queue[i]
-		dirFD := upperFD
-		if rel != "" {
-			var err error
-			dirFD, err = openRealDirAt(upperFD, rel)
-			if err != nil {
-				if errors.Is(err, unix.ENOENT) {
-					continue
-				}
-				return fmt.Errorf("open %s/%s: %w", UpperDir, rel, err)
-			}
-		}
-
-		names, err := readDirNamesAt(dirFD)
-		if err != nil {
-			if rel != "" {
-				_ = unix.Close(dirFD)
-			}
-			return fmt.Errorf("read %s/%s: %w", UpperDir, rel, err)
-		}
-
-		for _, name := range names {
-			var st unix.Stat_t
-			if err := unix.Fstatat(dirFD, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-				if errors.Is(err, unix.ENOENT) {
-					continue
-				}
-				if rel != "" {
-					_ = unix.Close(dirFD)
-				}
-				return fmt.Errorf("stat %s/%s: %w", UpperDir, joinRel(rel, name), err)
-			}
-
-			switch st.Mode & unix.S_IFMT {
-			case unix.S_IFDIR:
-				report.UpperDirs++
-				childFD, err := openRealDirAt(dirFD, name)
-				if err != nil {
-					if errors.Is(err, unix.ENOENT) {
-						continue
-					}
-					if rel != "" {
-						_ = unix.Close(dirFD)
-					}
-					return fmt.Errorf("open dir %s/%s: %w", UpperDir, joinRel(rel, name), err)
-				}
-				u, tr, xErr := countOverlayXattrsFD(childFD, &xattrBuf)
-				_ = unix.Close(childFD)
-				if xErr != nil {
-					if rel != "" {
-						_ = unix.Close(dirFD)
-					}
-					return fmt.Errorf("listxattr %s/%s: %w", UpperDir, joinRel(rel, name), xErr)
-				}
-				report.UserOverlayXattrs += u
-				report.TrustedOverlayXattrs += tr
-				queue = append(queue, joinRel(rel, name))
-
-			case unix.S_IFREG:
-				report.UpperFiles++
-				report.UpperBytes += st.Size
-				fileFD, err := unix.Openat2(dirFD, name, &unix.OpenHow{
-					Flags:   unix.O_RDONLY | unix.O_NONBLOCK | unix.O_CLOEXEC,
-					Resolve: resolveBeneathNoSymlink,
-				})
-				var u, tr int64
-				var xErr error
-				switch {
-				case err == nil:
-					u, tr, xErr = countOverlayXattrsFD(fileFD, &xattrBuf)
-					_ = unix.Close(fileFD)
-				case errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM):
-					u, tr, xErr = countOverlayXattrsPath(fmt.Sprintf("/proc/self/fd/%d/%s", dirFD, name), &xattrBuf)
-				case errors.Is(err, unix.ENOENT):
-					continue
-				default:
-					if rel != "" {
-						_ = unix.Close(dirFD)
-					}
-					return fmt.Errorf("open file %s/%s: %w", UpperDir, joinRel(rel, name), err)
-				}
-				if xErr != nil {
-					if rel != "" {
-						_ = unix.Close(dirFD)
-					}
-					return fmt.Errorf("listxattr %s/%s: %w", UpperDir, joinRel(rel, name), xErr)
-				}
-				report.UserOverlayXattrs += u
-				report.TrustedOverlayXattrs += tr
-
-			case unix.S_IFCHR:
-				if st.Rdev == 0 {
-					report.UpperWhiteouts++
-				}
-				u, tr, xErr := countOverlayXattrsPath(fmt.Sprintf("/proc/self/fd/%d/%s", dirFD, name), &xattrBuf)
-				if xErr != nil {
-					if rel != "" {
-						_ = unix.Close(dirFD)
-					}
-					return fmt.Errorf("listxattr %s/%s: %w", UpperDir, joinRel(rel, name), xErr)
-				}
-				report.UserOverlayXattrs += u
-				report.TrustedOverlayXattrs += tr
-
-			default:
-				u, tr, xErr := countOverlayXattrsPath(fmt.Sprintf("/proc/self/fd/%d/%s", dirFD, name), &xattrBuf)
-				if xErr != nil {
-					if rel != "" {
-						_ = unix.Close(dirFD)
-					}
-					return fmt.Errorf("listxattr %s/%s: %w", UpperDir, joinRel(rel, name), xErr)
-				}
-				report.UserOverlayXattrs += u
-				report.TrustedOverlayXattrs += tr
-			}
-		}
-
-		if rel != "" {
-			_ = unix.Close(dirFD)
-		}
-	}
-	return nil
-}
-
-func joinRel(rel, name string) string {
-	if rel == "" {
-		return name
-	}
-	return rel + "/" + name
-}
-
-func countOverlayXattrsFD(fd int, buf *[]byte) (int64, int64, error) {
-	return countOverlayXattrs(buf, func(dest []byte) (int, error) {
-		return unix.Flistxattr(fd, dest)
+// zeroSizeFileXattrs counts user.overlay.* xattrs on an empty regular file.
+func zeroSizeFileXattrs(dirFD int, name string, buf *[]byte) (int64, bool, error) {
+	fd, err := unix.Openat2(dirFD, name, &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_NONBLOCK | unix.O_NOCTTY | unix.O_CLOEXEC,
+		Resolve: resolveBeneathNoSymlink,
 	})
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) {
+			return 0, false, nil
+		}
+		return 0, false, err
+	}
+	defer func() { _ = unix.Close(fd) }()
+	return countOverlayXattrs(buf, func(dest []byte) (int, error) { return unix.Flistxattr(fd, dest) })
 }
 
-func countOverlayXattrsPath(p string, buf *[]byte) (int64, int64, error) {
-	return countOverlayXattrs(buf, func(dest []byte) (int, error) {
-		return unix.Llistxattr(p, dest)
-	})
-}
-
-func countOverlayXattrs(buf *[]byte, listFn func([]byte) (int, error)) (userCount, trustedCount int64, err error) {
+func countOverlayXattrs(buf *[]byte, listFn func([]byte) (int, error)) (count int64, whiteout bool, err error) {
 	n, err := listFn(*buf)
 	if errors.Is(err, unix.ERANGE) {
-		sz, szErr := listFn(nil)
-		if szErr != nil {
-			if isIgnorableXattrErr(szErr) {
-				return 0, 0, nil
-			}
-			return 0, 0, szErr
+		var sz int
+		if sz, err = listFn(nil); err == nil && sz > 0 {
+			*buf = make([]byte, sz)
+			n, err = listFn(*buf)
 		}
-		if sz <= 0 {
-			return 0, 0, nil
-		}
-		*buf = make([]byte, sz)
-		n, err = listFn(*buf)
 	}
 	if err != nil {
-		if isIgnorableXattrErr(err) {
-			return 0, 0, nil
+		if errors.Is(err, unix.ENODATA) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOENT) {
+			return 0, false, nil
 		}
-		return 0, 0, err
+		return 0, false, err
 	}
-	userCount, trustedCount = countOverlayXattrBytes((*buf)[:n])
-	return userCount, trustedCount, nil
-}
-
-func isIgnorableXattrErr(err error) bool {
-	return errors.Is(err, unix.ENODATA) ||
-		errors.Is(err, unix.EOPNOTSUPP) ||
-		errors.Is(err, unix.ENOENT)
-}
-
-func countOverlayXattrBytes(data []byte) (userCount, trustedCount int64) {
-	for len(data) > 0 {
-		idx := bytes.IndexByte(data, 0)
-		var entry []byte
-		if idx < 0 {
-			entry = data
-			data = nil
-		} else {
-			entry = data[:idx]
-			data = data[idx+1:]
-		}
+	for entry := range bytes.SplitSeq((*buf)[:n], []byte{0}) {
 		if bytes.HasPrefix(entry, userOverlayXattrPrefix) {
-			userCount++
-		} else if bytes.HasPrefix(entry, trustedOverlayXattrPrefix) {
-			trustedCount++
+			count++
+			whiteout = whiteout || bytes.Equal(entry, userOverlayWhiteout)
 		}
 	}
-	return userCount, trustedCount
+	return count, whiteout, nil
 }
