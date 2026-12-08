@@ -18,7 +18,7 @@ package overlay
 
 import "time"
 
-// On-disk V1 directory and metadata layout shared with overlay consumers.
+// On-disk V1 directory and metadata layout.
 const (
 	UpperDir           = "upper"
 	WorkDir            = "work"
@@ -31,6 +31,30 @@ const (
 	DigestMismatchFail  = "fail"
 	DigestMismatchReset = "reset"
 	DigestMismatchAllow = "allow"
+)
+
+// Shared defaults used by the library, the CLI, the Helm chart, and the docs.
+const (
+	// DefaultAnnotationPrefix namespaces all Pod annotations consumed by overlay-nri.
+	DefaultAnnotationPrefix = "overlay.nri.scclabs.dev/"
+
+	// DefaultHookPath is where the DaemonSet installs the static binary on the
+	// host so runc can invoke it as an OCI CreateContainer hook.
+	DefaultHookPath = "/opt/overlay-nri/bin/overlay-nri"
+
+	// DefaultHookTimeout is the OCI hook timeout injected by the plugin.
+	DefaultHookTimeout = 30 * time.Second
+
+	// MaxHookTimeout bounds the configurable OCI hook timeout.
+	MaxHookTimeout = time.Hour
+
+	// DefaultCleanupBudget bounds how long the OCI hook spends deleting
+	// reset trash before letting the container start; the remainder is reclaimed
+	// on later mounts and is never visible inside the container.
+	DefaultCleanupBudget = 5 * time.Second
+
+	// HookEnvPath is the only environment variable passed to the OCI hook.
+	HookEnvPath = "PATH=/usr/sbin:/usr/bin:/sbin:/bin"
 )
 
 // BaseImageMeta pins the base image that upper/ was created against.
@@ -51,8 +75,13 @@ type PrepareOptions struct {
 	Reset            bool
 	ResetGeneration  string
 	OnDigestMismatch string
-	OwnerUID         int // < 0 means skip chown
-	OwnerGID         int // < 0 means skip chown
+	// OwnerUID/OwnerGID are the host IDs container root maps to under a user
+	// namespace. A value <= 0 leaves that side of upper/'s ownership unchanged.
+	OwnerUID int
+	OwnerGID int
+	// CleanupBudget bounds synchronous deletion of reset trash. Zero means
+	// delete everything before returning.
+	CleanupBudget time.Duration
 }
 
 // HookOptions configures one OCI CreateContainer hook execution.
@@ -67,22 +96,23 @@ type HookOptions struct {
 	OnDigestMismatch string
 	ShmBytes         int64
 	Volatile         bool
+	CleanupBudget    time.Duration
 }
 
 // InspectReport summarizes persistent rootdisk state on disk.
 type InspectReport struct {
-	RootDisk             string         `json:"rootDisk"`
-	SubDir               string         `json:"subDir,omitempty"`
-	MetaPresent          bool           `json:"metaPresent"`
-	Meta                 *BaseImageMeta `json:"meta,omitempty"`
-	UpperExists          bool           `json:"upperExists"`
-	WorkExists           bool           `json:"workExists"`
-	UpperFiles           int64          `json:"upperFiles"`
-	UpperDirs            int64          `json:"upperDirs"`
-	UpperWhiteouts       int64          `json:"upperWhiteouts"`
-	UpperBytes           int64          `json:"upperBytes"`
-	UserOverlayXattrs    int64          `json:"userOverlayXattrs"`
-	TrustedOverlayXattrs int64          `json:"trustedOverlayXattrs"`
+	RootDisk          string         `json:"rootDisk"`
+	SubDir            string         `json:"subDir,omitempty"`
+	MetaPresent       bool           `json:"metaPresent"`
+	Meta              *BaseImageMeta `json:"meta,omitempty"`
+	UpperExists       bool           `json:"upperExists"`
+	WorkExists        bool           `json:"workExists"`
+	UpperFiles        int64          `json:"upperFiles"`
+	UpperDirs         int64          `json:"upperDirs"`
+	UpperWhiteouts    int64          `json:"upperWhiteouts"`
+	UpperBytes        int64          `json:"upperBytes"`
+	UserOverlayXattrs int64          `json:"userOverlayXattrs"`
+	ResetTrash        int64          `json:"resetTrash"`
 }
 
 // PreflightCheck represents one host readiness check.

@@ -29,30 +29,30 @@ func makeBenchPodAndContainer(optedIn bool, idx int) (*api.PodSandbox, *api.Cont
 	ann := map[string]string{
 		"prometheus.io/scrape":                    "true",
 		"prometheus.io/port":                      "9090",
-		"kubectl.kubernetes.io/default-container": "devbox",
+		"kubectl.kubernetes.io/default-container": "workspace",
 	}
 	if optedIn {
-		ann[AnnotationMountPrefix+"devbox"] = "/mnt/.devbox-rootdisk"
-		ann[AnnotationShmSizePercentPrefix+"devbox"] = "50"
-		ann[AnnotationBaseImagePrefix+"devbox"] = "ubuntu:24.04"
-		ann[AnnotationBaseDigestPrefix+"devbox"] = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		ann[AnnotationMountPrefix+"workspace"] = "/mnt/.overlay-rootdisk"
+		ann[AnnotationShmSizePercentPrefix+"workspace"] = "50"
+		ann[AnnotationBaseImagePrefix+"workspace"] = "ubuntu:24.04"
+		ann[AnnotationBaseDigestPrefix+"workspace"] = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	}
 	pod := &api.PodSandbox{
 		Id:          fmt.Sprintf("pod-%d", idx),
 		Namespace:   "default",
-		Name:        fmt.Sprintf("devbox-%d", idx),
+		Name:        fmt.Sprintf("ws-%d", idx),
 		Annotations: ann,
 	}
 	ctr := &api.Container{
 		Id:    fmt.Sprintf("ctr-%d", idx),
-		Name:  "devbox",
+		Name:  "workspace",
 		Image: &api.Image{Name: "ubuntu:24.04", Digest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
 		Mounts: []*api.Mount{
 			{Destination: "/proc", Source: "proc", Type: "proc"},
 			{Destination: "/dev", Source: "tmpfs", Type: "tmpfs"},
 			{Destination: "/dev/shm", Source: "/var/lib/kubelet/pods/u1/volumes/empty-dir/shm", Type: "bind"},
 			{Destination: "/etc/hosts", Source: "/var/lib/kubelet/pods/u1/etc-hosts", Type: "bind"},
-			{Destination: "/mnt/.devbox-rootdisk", Source: "/var/lib/kubelet/pods/u1/volumes/csi/pvc1/mount", Type: "bind"},
+			{Destination: "/mnt/.overlay-rootdisk", Source: "/var/lib/kubelet/pods/u1/volumes/csi/pvc1/mount", Type: "bind"},
 		},
 		Linux: &api.LinuxContainer{
 			Resources: &api.LinuxResources{
@@ -104,12 +104,12 @@ func BenchmarkParseContainerConfig_NonOptedIn(b *testing.B) {
 	ann := map[string]string{
 		"prometheus.io/scrape":                    "true",
 		"prometheus.io/port":                      "9090",
-		"kubectl.kubernetes.io/default-container": "devbox",
+		"kubectl.kubernetes.io/default-container": "workspace",
 	}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		cfg, err := ParseContainerConfig(ann, "devbox")
+		cfg, err := ParseContainerConfig(ann, "workspace")
 		if err != nil || cfg != nil {
 			b.Fatalf("unexpected (%v, %v)", cfg, err)
 		}
@@ -118,15 +118,15 @@ func BenchmarkParseContainerConfig_NonOptedIn(b *testing.B) {
 
 func BenchmarkParseContainerConfig_OptedIn(b *testing.B) {
 	ann := map[string]string{
-		AnnotationMountPrefix + "devbox":          "/mnt/.devbox-rootdisk",
-		AnnotationShmSizePercentPrefix + "devbox": "50",
-		AnnotationBaseImagePrefix + "devbox":      "ubuntu:24.04",
-		AnnotationBaseDigestPrefix + "devbox":     "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		AnnotationMountPrefix + "workspace":          "/mnt/.overlay-rootdisk",
+		AnnotationShmSizePercentPrefix + "workspace": "50",
+		AnnotationBaseImagePrefix + "workspace":      "ubuntu:24.04",
+		AnnotationBaseDigestPrefix + "workspace":     "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 	}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		cfg, err := ParseContainerConfig(ann, "devbox")
+		cfg, err := ParseContainerConfig(ann, "workspace")
 		if err != nil || cfg == nil {
 			b.Fatalf("unexpected (%v, %v)", cfg, err)
 		}
@@ -151,33 +151,6 @@ func makeMountInfoSample(totalMounts int) (string, string) {
 	return sb.String(), rootfs
 }
 
-func benchmarkMountInfo(b *testing.B, totalMounts int) {
-	sample, rootfs := makeMountInfoSample(totalMounts)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		entries, err := ParseMountInfo(strings.NewReader(sample))
-		if err != nil {
-			b.Fatal(err)
-		}
-		_, children, err := DirectChildMounts(entries, rootfs)
-		if err != nil {
-			b.Fatal(err)
-		}
-		if len(children) != 4 {
-			b.Fatalf("got %d children, want 4", len(children))
-		}
-	}
-}
-
-func BenchmarkMountInfoAndDirectChildren_100(b *testing.B) {
-	benchmarkMountInfo(b, 100)
-}
-
-func BenchmarkMountInfoAndDirectChildren_1000(b *testing.B) {
-	benchmarkMountInfo(b, 1000)
-}
-
 func benchmarkDirectChildMountsFromReader(b *testing.B, totalMounts int) {
 	sample, rootfs := makeMountInfoSample(totalMounts)
 	b.ReportAllocs()
@@ -199,6 +172,133 @@ func BenchmarkDirectChildMountsFromReader_100(b *testing.B) {
 
 func BenchmarkDirectChildMountsFromReader_1000(b *testing.B) {
 	benchmarkDirectChildMountsFromReader(b, 1000)
+}
+
+func BenchmarkMountInfo_10000Mounts(b *testing.B) {
+	benchmarkDirectChildMountsFromReader(b, 10000)
+}
+
+func BenchmarkPolicyMatch_10000Namespaces(b *testing.B) {
+	allowed := make([]string, 10000)
+	for i := range allowed {
+		allowed[i] = fmt.Sprintf("team-%05d", i)
+	}
+	prefixes := make([]string, 1000)
+	for i := range prefixes {
+		prefixes[i] = fmt.Sprintf("/mnt/disks/d%04d/", i)
+	}
+	pol := compilePolicy(Policy{AllowedNamespaces: allowed, AllowedRootdiskPrefixes: prefixes})
+	allows := func(ns string) bool { _, ok := pol.allowedNS[ns]; return ok }
+	src := "/mnt/disks/d0999/volumes/csi/pvc/mount"
+	b.ReportAllocs()
+	for b.Loop() {
+		if !allows("team-09999") || allows("other") || !pol.allowsSource(src) || pol.allowsSource("/mnt/disks/d1000/x") {
+			b.Fatal("unexpected policy result")
+		}
+	}
+}
+
+func BenchmarkMetricsWritePrometheus(b *testing.B) {
+	m := NewMetrics("0.3.0")
+	for range 100 {
+		m.ObserveCreateContainer(MetricResultInjected, 250*time.Microsecond)
+	}
+	buf := make([]byte, 0, 4096)
+	b.ReportAllocs()
+	for b.Loop() {
+		buf = m.AppendPrometheus(buf[:0])
+	}
+}
+
+func TestCreateContainerNonAnnotatedZeroAllocs(t *testing.T) {
+	p := &Plugin{HookPath: DefaultHookPath, Metrics: NewMetrics("0.3.0")}
+	pod, ctr := makeBenchPodAndContainer(false, 0)
+	ctx := t.Context()
+	if _, _, err := p.CreateContainer(ctx, pod, ctr); err != nil {
+		t.Fatal(err)
+	}
+	allocs := testing.AllocsPerRun(1000, func() {
+		_, _, _ = p.CreateContainer(ctx, pod, ctr)
+	})
+	if allocs != 0 {
+		t.Fatalf("non-annotated CreateContainer allocates %.1f times per call, want 0", allocs)
+	}
+	m := NewMetrics("0.3.0")
+	buf := m.AppendPrometheus(nil)
+	if allocs := testing.AllocsPerRun(100, func() { buf = m.AppendPrometheus(buf[:0]) }); allocs != 0 {
+		t.Fatalf("AppendPrometheus allocates %.1f times with a warm buffer, want 0", allocs)
+	}
+}
+
+func FuzzParseContainerConfig(f *testing.F) {
+	f.Add("/mnt/root", "50", "", "/tmp,/var/cache", "/opt/sdk", "ws-1", "true", "fail")
+	f.Add("/mnt/root", "", "2Gi", "", "", "", "false", "reset")
+	f.Add("relative", "101", "-1", ",,", "/mnt/root", "../x", "maybe", "bogus")
+	f.Fuzz(func(t *testing.T, mount, pct, size, eph, lower, subdir, volatile, mismatch string) {
+		ann := map[string]string{
+			AnnotationMountPrefix + "app":            mount,
+			AnnotationShmSizePercentPrefix + "app":   pct,
+			AnnotationShmSizePrefix + "app":          size,
+			AnnotationEphemeralPathsPrefix + "app":   eph,
+			AnnotationLowerMountsPrefix + "app":      lower,
+			AnnotationSubDirPrefix + "app":           subdir,
+			AnnotationVolatilePrefix + "app":         volatile,
+			AnnotationOnDigestMismatchPrefix + "app": mismatch,
+		}
+		cfg, err := ParseContainerConfig(ann, "app")
+		if err != nil {
+			return
+		}
+		if cfg == nil {
+			t.Fatal("opted-in config returned nil without error")
+		}
+		if cfg.SubDir != "" {
+			if err := ValidateSubDir(cfg.SubDir); err != nil {
+				t.Fatalf("accepted invalid subdir %q: %v", cfg.SubDir, err)
+			}
+		}
+		for _, p := range append(append([]string{cfg.MountPath}, cfg.EphemeralPaths...), cfg.LowerMounts...) {
+			if HasControlChars(p) || !strings.HasPrefix(p, "/") {
+				t.Fatalf("accepted invalid path %q", p)
+			}
+		}
+		if cfg.ShmSizePercent < 0 || cfg.ShmSizePercent > 100 || cfg.ShmSizeBytes < 0 {
+			t.Fatalf("accepted invalid shm size %+v", cfg)
+		}
+	})
+}
+
+func FuzzParseByteSize(f *testing.F) {
+	for _, s := range []string{"2Gi", "1", "0", "512Mi", "1.5G", "9999999999999Ti", "-1", "1e3", ""} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		n, err := ParseByteSize(s)
+		if err == nil && n < 0 {
+			t.Fatalf("ParseByteSize(%q) = %d, want non-negative", s, n)
+		}
+	})
+}
+
+func FuzzDirectChildMountsFromReader(f *testing.F) {
+	sample, _ := makeMountInfoSample(16)
+	f.Add(sample)
+	f.Add("100 22 0:50 / /r rw - overlay overlay rw\n101 100 0:51 / /r/a\\040b rw - tmpfs tmpfs rw\n")
+	f.Add("garbage")
+	rootfs := "/run/containerd/io.containerd.runtime.v2.task/k8s.io/abc/rootfs"
+	f.Fuzz(func(t *testing.T, data string) {
+		for _, root := range []string{rootfs, "/r"} {
+			id, children, err := DirectChildMountsFromReader(strings.NewReader(data), root)
+			if err != nil {
+				continue
+			}
+			for _, c := range children {
+				if c.ParentID != id || !strings.HasPrefix(c.Target, root+"/") || strings.IndexByte(c.Target, 0) >= 0 {
+					t.Fatalf("invalid child %+v for rootfs id %d", c, id)
+				}
+			}
+		}
+	})
 }
 
 func BenchmarkCreateContainer_NonAnnotated_WithMetrics(b *testing.B) {
@@ -226,14 +326,14 @@ func BenchmarkCreateContainer_OptedIn_V2(b *testing.B) {
 		Metrics: NewMetrics("0.2.0"),
 	}
 	pod, ctr := makeBenchPodAndContainer(true, 0)
-	delete(pod.Annotations, AnnotationShmSizePercentPrefix+"devbox")
-	pod.Annotations[AnnotationShmSizePrefix+"devbox"] = "2Gi"
-	pod.Annotations[AnnotationSubDirPrefix+"devbox"] = "ws-0"
-	pod.Annotations[AnnotationResetGenerationPrefix+"devbox"] = "gen-1"
-	pod.Annotations[AnnotationOnDigestMismatchPrefix+"devbox"] = "reset"
-	pod.Annotations[AnnotationVolatilePrefix+"devbox"] = "true"
-	pod.Annotations[AnnotationEphemeralPathsPrefix+"devbox"] = "/tmp,/var/cache"
-	pod.Annotations[AnnotationLowerMountsPrefix+"devbox"] = "/opt/sdk"
+	delete(pod.Annotations, AnnotationShmSizePercentPrefix+"workspace")
+	pod.Annotations[AnnotationShmSizePrefix+"workspace"] = "2Gi"
+	pod.Annotations[AnnotationSubDirPrefix+"workspace"] = "ws-0"
+	pod.Annotations[AnnotationResetGenerationPrefix+"workspace"] = "gen-1"
+	pod.Annotations[AnnotationOnDigestMismatchPrefix+"workspace"] = "reset"
+	pod.Annotations[AnnotationVolatilePrefix+"workspace"] = "true"
+	pod.Annotations[AnnotationEphemeralPathsPrefix+"workspace"] = "/tmp,/var/cache"
+	pod.Annotations[AnnotationLowerMountsPrefix+"workspace"] = "/opt/sdk"
 	ctr.Mounts = append(ctr.Mounts, &api.Mount{
 		Destination: "/opt/sdk",
 		Source:      "/var/lib/kubelet/pods/u1/volumes/csi/sdk/mount",

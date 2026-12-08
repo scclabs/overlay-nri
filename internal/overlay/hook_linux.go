@@ -23,10 +23,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -36,7 +40,23 @@ const (
 		unix.MS_SYNCHRONOUS | unix.MS_MANDLOCK | unix.MS_NOATIME | unix.MS_NODIRATIME | unix.MS_RELATIME
 	resolveInRootSafe = unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_MAGICLINKS
 	maxBundleConfig   = 16 << 20
+	// The stage tmpfs only holds empty mountpoint directories.
+	stageTmpfsOpts = "size=64k,nr_inodes=64,mode=0700"
 )
+
+type devIno struct{ dev, ino uint64 }
+
+func fdDevIno(fd int) devIno {
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return devIno{}
+	}
+	return devIno{uint64(st.Dev), st.Ino} //nolint:unconvert
+}
+
+func procFDPath(fd int) string {
+	return "/proc/self/fd/" + strconv.Itoa(fd)
+}
 
 // ociHookState is the subset of OCI Runtime Spec State JSON sent on stdin.
 type ociHookState struct {
@@ -80,13 +100,15 @@ func RunOCIHook(stdin io.Reader, opts HookOptions) error {
 	return assembleRootfs(bundle, rootfs, opts, ownerUID, ownerGID)
 }
 
+// resolveMappedOwner returns the host ID that container ID 0 maps to, or 0
+// when there is no non-identity mapping for it.
 func resolveMappedOwner(mappings []ociIDMapping) int {
 	for _, m := range mappings {
-		if m.ContainerID == 0 && m.HostID != 0 {
+		if m.Size > 0 && m.ContainerID == 0 && m.HostID != 0 && m.HostID <= math.MaxInt32 {
 			return int(m.HostID)
 		}
 	}
-	return -1
+	return 0
 }
 
 func resolveBundleOwners(cfg *ociConfig) (ownerUID, ownerGID int) {
@@ -124,11 +146,11 @@ func readBundleConfig(bundle string) (ociConfig, error) {
 func resolveBundleConfig(bundle string) (rootfs string, ownerUID, ownerGID int, err error) {
 	cfg, err := readBundleConfig(bundle)
 	if err != nil {
-		return "", -1, -1, err
+		return "", 0, 0, err
 	}
 	rootPath := strings.TrimSpace(cfg.Root.Path)
-	if rootPath == "" || hasControlChars(rootPath) {
-		return "", -1, -1, errors.New("bundle config.json has invalid root.path")
+	if rootPath == "" || HasControlChars(rootPath) {
+		return "", 0, 0, errors.New("bundle config.json has invalid root.path")
 	}
 
 	if filepath.IsAbs(rootPath) {
@@ -136,20 +158,15 @@ func resolveBundleConfig(bundle string) (rootfs string, ownerUID, ownerGID int, 
 	} else {
 		cleanRel := path.Clean(rootPath)
 		if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, "../") {
-			return "", -1, -1, fmt.Errorf("bundle config.json root.path escapes bundle: %q", cfg.Root.Path)
+			return "", 0, 0, fmt.Errorf("bundle config.json root.path escapes bundle: %q", cfg.Root.Path)
 		}
 		rootfs = filepath.Join(bundle, cleanRel)
 	}
 	if err := validateHostPath(rootfs); err != nil {
-		return "", -1, -1, fmt.Errorf("invalid resolved rootfs path %q: %w", rootfs, err)
+		return "", 0, 0, fmt.Errorf("invalid resolved rootfs path %q: %w", rootfs, err)
 	}
 	ownerUID, ownerGID = resolveBundleOwners(&cfg)
 	return rootfs, ownerUID, ownerGID, nil
-}
-
-func resolveBundleRootfs(bundle string) (string, error) {
-	rootfs, _, _, err := resolveBundleConfig(bundle)
-	return rootfs, err
 }
 
 // AssembleRootfs pins/resets the persistent rootdisk, optionally resizes /dev/shm,
@@ -162,7 +179,7 @@ func AssembleRootfs(bundle, rootfs string, opts HookOptions) error {
 	if err := validateHostPath(bundle); err != nil {
 		return fmt.Errorf("invalid bundle path %q: %w", bundle, err)
 	}
-	ownerUID, ownerGID := -1, -1
+	ownerUID, ownerGID := 0, 0
 	if cfg, err := readBundleConfig(bundle); err == nil {
 		ownerUID, ownerGID = resolveBundleOwners(&cfg)
 	} else if !errors.Is(err, unix.ENOENT) && !errors.Is(err, os.ErrNotExist) {
@@ -177,21 +194,50 @@ func assembleRootfs(bundle, rootfs string, opts HookOptions, ownerUID, ownerGID 
 		return fmt.Errorf("invalid rootfs path %q: %w", rootfs, err)
 	}
 
-	lowerDirs := make([]string, 0, len(opts.LowerDirs))
+	if len(opts.LowerDirs) > maxLowerMounts {
+		return fmt.Errorf("too many lowerdirs: %d > %d", len(opts.LowerDirs), maxLowerMounts)
+	}
+	// Hold O_PATH descriptors for upper/, work/, and every lowerdir and mount
+	// through /proc/self/fd so no path can be swapped after validation.
+	var fds []int
+	defer func() {
+		for _, fd := range fds {
+			_ = unix.Close(fd)
+		}
+	}()
+	openPath := func(dirFD int, name string) (int, error) {
+		fd, err := unix.Openat(dirFD, name, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err == nil {
+			fds = append(fds, fd)
+		}
+		return fd, err
+	}
+	// Validate and pin every lowerdir before PrepareRootDisk can reset the
+	// volume, so a bad lowerdir never costs the user their upper/ data.
+	lowerFDs := make([]int, 0, len(opts.LowerDirs))
+	lowerIDs := make([]devIno, 0, len(opts.LowerDirs))
 	for i, d := range opts.LowerDirs {
 		if err := validateRootDiskHostPath(d); err != nil {
 			return fmt.Errorf("invalid lowerdir[%d] %q: %w", i, d, err)
 		}
-		cleanLower := cleanAbsPath(d)
-		fd, err := unix.Open(cleanLower, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		fd, err := openPath(unix.AT_FDCWD, cleanAbsPath(d))
 		if err != nil {
-			return fmt.Errorf("open lowerdir[%d] %s: %w", i, cleanLower, err)
+			return fmt.Errorf("open lowerdir[%d] %s: %w", i, d, err)
 		}
-		_ = unix.Close(fd)
-		lowerDirs = append(lowerDirs, cleanLower)
+		id := fdDevIno(fd)
+		if slices.Contains(lowerIDs, id) {
+			return fmt.Errorf("lowerdir[%d] %s is the same directory as another lowerdir", i, d)
+		}
+		lowerIDs = append(lowerIDs, id)
+		lowerFDs = append(lowerFDs, fd)
+	}
+	if len(lowerIDs) > 0 && validateRootDiskHostPath(opts.RootDisk) == nil {
+		if rootFD, err := openPath(unix.AT_FDCWD, cleanAbsPath(opts.RootDisk)); err == nil && slices.Contains(lowerIDs, fdDevIno(rootFD)) {
+			return fmt.Errorf("a lowerdir is the same directory as the rootdisk %s", opts.RootDisk)
+		}
 	}
 
-	if _, err := PrepareRootDiskWithOptions(opts.RootDisk, PrepareOptions{
+	if _, err := PrepareRootDisk(opts.RootDisk, PrepareOptions{
 		SubDir:           opts.SubDir,
 		ImageRef:         opts.ImageRef,
 		ImageDigest:      opts.ImageDigest,
@@ -200,13 +246,26 @@ func assembleRootfs(bundle, rootfs string, opts HookOptions, ownerUID, ownerGID 
 		OnDigestMismatch: opts.OnDigestMismatch,
 		OwnerUID:         ownerUID,
 		OwnerGID:         ownerGID,
+		CleanupBudget:    opts.CleanupBudget,
 	}); err != nil {
 		return err
 	}
 
-	effectiveRootDisk := cleanAbsPath(opts.RootDisk)
-	if opts.SubDir != "" {
-		effectiveRootDisk = filepath.Join(effectiveRootDisk, filepath.FromSlash(opts.SubDir))
+	targetFD, err := openTargetDir(opts.RootDisk, opts.SubDir, false)
+	if err != nil {
+		return err
+	}
+	fds = append(fds, targetFD)
+	upperFD, err := openPath(targetFD, UpperDir)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", UpperDir, err)
+	}
+	workFD, err := openPath(targetFD, WorkDir)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", WorkDir, err)
+	}
+	if slices.Contains(lowerIDs, fdDevIno(targetFD)) {
+		return fmt.Errorf("a lowerdir is the same directory as the rootdisk target")
 	}
 
 	if opts.ShmBytes > 0 {
@@ -237,13 +296,13 @@ func assembleRootfs(bundle, rootfs string, opts HookOptions, ownerUID, ownerGID 
 	if err != nil {
 		return fmt.Errorf("open bundle dir %s: %w", bundle, err)
 	}
-	stageFD, err := ensureRealDirAt(bundleFD, ".overlay-nri-stage", 0o700)
+	stageFD, err := ensureRealDirAt(bundleFD, ".overlay-nri-stage", privateDirMode, false)
 	if err != nil {
 		_ = unix.Close(bundleFD)
 		return fmt.Errorf("create stage dir: %w", err)
 	}
-	mountErr := unix.Mount("tmpfs", fmt.Sprintf("/proc/self/fd/%d", stageFD), "tmpfs",
-		unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, "size=16m")
+	mountErr := unix.Mount("tmpfs", procFDPath(stageFD), "tmpfs",
+		unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, stageTmpfsOpts)
 	_ = unix.Close(stageFD)
 	if mountErr != nil {
 		_ = unix.Close(bundleFD)
@@ -262,21 +321,21 @@ func assembleRootfs(bundle, rootfs string, opts HookOptions, ownerUID, ownerGID 
 	if err != nil {
 		return fmt.Errorf("reopen stage dir: %w", err)
 	}
-	if err := unix.Mount("", fmt.Sprintf("/proc/self/fd/%d", stageMountFD), "", unix.MS_PRIVATE, ""); err != nil {
+	if err := unix.Mount("", procFDPath(stageMountFD), "", unix.MS_PRIVATE, ""); err != nil {
 		_ = unix.Close(stageMountFD)
 		return fmt.Errorf("make stage private: %w", err)
 	}
 
-	if lowerFD, err := ensureRealDirAt(stageMountFD, "lower", 0o755); err != nil {
+	if lowerFD, err := ensureRealDirAt(stageMountFD, "lower", 0o755, false); err != nil {
 		_ = unix.Close(stageMountFD)
 		return fmt.Errorf("create lower dir: %w", err)
 	} else {
 		_ = unix.Close(lowerFD)
 	}
-	extraNames := make([]string, len(lowerDirs))
-	for i := range lowerDirs {
+	extraNames := make([]string, len(lowerFDs))
+	for i := range lowerFDs {
 		extraName := fmt.Sprintf("lower-extra-%d", i)
-		extraFD, err := ensureRealDirAt(stageMountFD, extraName, 0o755)
+		extraFD, err := ensureRealDirAt(stageMountFD, extraName, 0o755, false)
 		if err != nil {
 			_ = unix.Close(stageMountFD)
 			return fmt.Errorf("create %s dir: %w", extraName, err)
@@ -284,7 +343,7 @@ func assembleRootfs(bundle, rootfs string, opts HookOptions, ownerUID, ownerGID 
 		_ = unix.Close(extraFD)
 		extraNames[i] = extraName
 	}
-	if mergedFDInit, err := ensureRealDirAt(stageMountFD, "merged", 0o755); err != nil {
+	if mergedFDInit, err := ensureRealDirAt(stageMountFD, "merged", 0o755, false); err != nil {
 		_ = unix.Close(stageMountFD)
 		return fmt.Errorf("create merged dir: %w", err)
 	} else {
@@ -297,11 +356,11 @@ func assembleRootfs(bundle, rootfs string, opts HookOptions, ownerUID, ownerGID 
 
 	// Extra lower layers stack above the container base image in argument order
 	// (extra0:extra1:...:base) so upperdir copy-up remains isolated from all lowers.
-	lowerLayers := make([]string, 0, len(lowerDirs)+1)
-	for i, extraSrc := range lowerDirs {
+	lowerLayers := make([]string, 0, len(lowerFDs)+1)
+	for i, fd := range lowerFDs {
 		extraMount := filepath.Join(stage, extraNames[i])
-		if err := unix.Mount(extraSrc, extraMount, "", unix.MS_BIND, ""); err != nil {
-			return fmt.Errorf("bind lowerdir[%d] %s: %w", i, extraSrc, err)
+		if err := unix.Mount(procFDPath(fd), extraMount, "", unix.MS_BIND, ""); err != nil {
+			return fmt.Errorf("bind lowerdir[%d] %s: %w", i, opts.LowerDirs[i], err)
 		}
 		if err := unix.Mount("", extraMount, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY, ""); err != nil {
 			return fmt.Errorf("remount lowerdir[%d] read-only: %w", i, err)
@@ -324,13 +383,13 @@ func assembleRootfs(bundle, rootfs string, opts HookOptions, ownerUID, ownerGID 
 	overlayOpts := fmt.Sprintf(
 		"lowerdir=%s,upperdir=%s,workdir=%s,metacopy=off,index=off,redirect_dir=nofollow,userxattr",
 		strings.Join(lowerLayers, ":"),
-		escapeOverlayOpt(filepath.Join(effectiveRootDisk, UpperDir)),
-		escapeOverlayOpt(filepath.Join(effectiveRootDisk, WorkDir)),
+		escapeOverlayOpt(procFDPath(upperFD)),
+		escapeOverlayOpt(procFDPath(workFD)),
 	)
 	if opts.Volatile {
 		overlayOpts += ",volatile"
 	}
-	userNS := ownerUID >= 0 || ownerGID >= 0
+	userNS := ownerUID > 0 || ownerGID > 0
 	if err := unix.Mount("overlay", merged, "overlay", 0, overlayOpts); err != nil {
 		return classifyOverlayMountError(err, userNS)
 	}
@@ -341,22 +400,39 @@ func assembleRootfs(bundle, rootfs string, opts HookOptions, ownerUID, ownerGID 
 	}
 	defer func() { _ = unix.Close(mergedFD) }()
 
+	rootfsFD, err := unix.Open(rootfs, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("open rootfs: %w", err)
+	}
+	defer func() { _ = unix.Close(rootfsFD) }()
 	prefix := strings.TrimSuffix(rootfs, "/") + "/"
 	for _, child := range children {
 		rel := strings.TrimPrefix(child.Target, prefix)
 		if rel == "" || rel == child.Target {
 			continue
 		}
-		srcInfo, statErr := os.Lstat(child.Target)
-		if statErr != nil {
-			return fmt.Errorf("stat child mount %s: %w", child.Target, statErr)
+		// Resolve the source mountpoint strictly beneath rootfs; mountinfo
+		// targets are symlink-free real paths.
+		srcFD, err := unix.Openat2(rootfsFD, rel, &unix.OpenHow{
+			Flags:   unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC,
+			Resolve: resolveBeneathNoSymlink | unix.RESOLVE_NO_MAGICLINKS,
+		})
+		if err != nil {
+			return fmt.Errorf("open child mount %s: %w", child.Target, err)
 		}
-		targetFD, targetErr := ensureMountTargetAt(mergedFD, rel, srcInfo.IsDir())
+		var st unix.Stat_t
+		if err := unix.Fstat(srcFD, &st); err != nil {
+			_ = unix.Close(srcFD)
+			return fmt.Errorf("stat child mount %s: %w", child.Target, err)
+		}
+		targetFD, targetErr := ensureMountTargetAt(mergedFD, rel, st.Mode&unix.S_IFMT == unix.S_IFDIR)
 		if targetErr != nil {
+			_ = unix.Close(srcFD)
 			return fmt.Errorf("prepare mount target %s: %w", rel, targetErr)
 		}
-		moveErr := unix.Mount(child.Target, fmt.Sprintf("/proc/self/fd/%d", targetFD), "", unix.MS_MOVE, "")
+		moveErr := unix.Mount(procFDPath(srcFD), procFDPath(targetFD), "", unix.MS_MOVE, "")
 		_ = unix.Close(targetFD)
+		_ = unix.Close(srcFD)
 		if moveErr != nil {
 			return fmt.Errorf("move mount %s: %w", child.Target, moveErr)
 		}
@@ -406,7 +482,7 @@ func ensureMountTargetAt(mergedFD int, rel string, isDir bool) (int, error) {
 	if statErr := unix.Fstatat(parentFD, base, &st, unix.AT_SYMLINK_NOFOLLOW); statErr == nil {
 		ft := st.Mode & unix.S_IFMT
 		if ft == unix.S_IFLNK || (ft == unix.S_IFDIR) != isDir {
-			if err := removeEntryAt(parentFD, base); err != nil {
+			if err := removeTreeAt(parentFD, base, time.Time{}); err != nil {
 				return -1, fmt.Errorf("replace conflicting entry %s: %w", cleanRel, err)
 			}
 		}
@@ -552,7 +628,7 @@ func resizeShm(rootfs string, targetBytes int64) error {
 		return nil
 	}
 	flags := uintptr(st.Flags)&shmKeptFlags | unix.MS_REMOUNT
-	shmProcPath := fmt.Sprintf("/proc/self/fd/%d", shmFD)
+	shmProcPath := procFDPath(shmFD)
 	if err := unix.Mount("", shmProcPath, "", flags, fmt.Sprintf("size=%d", targetBytes)); err != nil {
 		return fmt.Errorf("remount dev/shm size=%d: %w", targetBytes, err)
 	}

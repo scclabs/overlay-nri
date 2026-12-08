@@ -18,10 +18,11 @@ package overlay
 
 import (
 	"bytes"
+	"io"
 	"log/slog"
+	"maps"
 	"math"
-	"net/http"
-	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -33,7 +34,7 @@ import (
 
 func TestParseContainerConfig(t *testing.T) {
 	t.Run("opt-in absent returns nil", func(t *testing.T) {
-		cfg, err := ParseContainerConfig(map[string]string{"other": "1"}, "devbox")
+		cfg, err := ParseContainerConfig(map[string]string{"other": "1"}, "workspace")
 		if err != nil || cfg != nil {
 			t.Fatalf("got (%+v, %v), want (nil, nil)", cfg, err)
 		}
@@ -41,12 +42,12 @@ func TestParseContainerConfig(t *testing.T) {
 
 	t.Run("single mount annotation succeeds", func(t *testing.T) {
 		cfg, err := ParseContainerConfig(map[string]string{
-			AnnotationMountPrefix + "devbox": "/mnt/.devbox-rootdisk",
-		}, "devbox")
+			AnnotationMountPrefix + "workspace": "/mnt/.overlay-rootdisk",
+		}, "workspace")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if cfg.MountPath != "/mnt/.devbox-rootdisk" || cfg.Reset || cfg.ShmSizePercent != 0 {
+		if cfg.MountPath != "/mnt/.overlay-rootdisk" || cfg.Reset || cfg.ShmSizePercent != 0 {
 			t.Fatalf("unexpected config: %+v", cfg)
 		}
 	})
@@ -71,8 +72,8 @@ func TestParseContainerConfig(t *testing.T) {
 	for _, bad := range []string{"", "/", "relative/path", "/a/../b", "/a//b", "/a,b"} {
 		t.Run("rejects bad mount "+bad, func(t *testing.T) {
 			if _, err := ParseContainerConfig(map[string]string{
-				AnnotationMountPrefix + "devbox": bad,
-			}, "devbox"); err == nil {
+				AnnotationMountPrefix + "workspace": bad,
+			}, "workspace"); err == nil {
 				t.Fatalf("expected error for mount %q", bad)
 			}
 		})
@@ -80,9 +81,9 @@ func TestParseContainerConfig(t *testing.T) {
 
 	t.Run("rejects bad shm percent", func(t *testing.T) {
 		if _, err := ParseContainerConfig(map[string]string{
-			AnnotationMountPrefix + "devbox":          "/mnt/root",
-			AnnotationShmSizePercentPrefix + "devbox": "101",
-		}, "devbox"); err == nil {
+			AnnotationMountPrefix + "workspace":          "/mnt/root",
+			AnnotationShmSizePercentPrefix + "workspace": "101",
+		}, "workspace"); err == nil {
 			t.Fatal("expected error for shm percent > 100")
 		}
 	})
@@ -99,14 +100,10 @@ func TestDirectChildMounts(t *testing.T) {
 105 100 8:1 /etc/hosts /run/containerd/io.containerd.runtime.v2.task/k8s.io/abc/rootfs/etc/hosts rw - ext4 /dev/sda1 rw
 106 100 8:1 /usr/bin/nvidia-smi /run/containerd/io.containerd.runtime.v2.task/k8s.io/abc/rootfs/usr/bin/nvidia-smi ro - ext4 /dev/sda1 ro
 `
-	entries, err := ParseMountInfo(strings.NewReader(sample))
-	if err != nil {
-		t.Fatalf("ParseMountInfo: %v", err)
-	}
 	rootfs := "/run/containerd/io.containerd.runtime.v2.task/k8s.io/abc/rootfs"
-	id, children, err := DirectChildMounts(entries, rootfs)
+	id, children, err := DirectChildMountsFromReader(strings.NewReader(sample), rootfs)
 	if err != nil {
-		t.Fatalf("DirectChildMounts: %v", err)
+		t.Fatalf("DirectChildMountsFromReader: %v", err)
 	}
 	if id != 100 {
 		t.Fatalf("rootfs id = %d, want 100", id)
@@ -143,17 +140,17 @@ func TestPluginCreateContainer(t *testing.T) {
 			Namespace: "team-a",
 			Name:      "box-1",
 			Annotations: map[string]string{
-				AnnotationMountPrefix + "devbox":          "/mnt/.devbox-rootdisk",
-				AnnotationResetPrefix + "devbox":          "true",
-				AnnotationShmSizePercentPrefix + "devbox": "50",
-				AnnotationBaseImagePrefix + "devbox":      "nvcr.io/nvidia/pytorch:25.08-py3",
-				AnnotationBaseDigestPrefix + "devbox":     "sha256:deadbeef",
+				AnnotationMountPrefix + "workspace":          "/mnt/.overlay-rootdisk",
+				AnnotationResetPrefix + "workspace":          "true",
+				AnnotationShmSizePercentPrefix + "workspace": "50",
+				AnnotationBaseImagePrefix + "workspace":      "nvcr.io/nvidia/pytorch:25.08-py3",
+				AnnotationBaseDigestPrefix + "workspace":     "sha256:deadbeef",
 			},
 		}
 		ctr := &api.Container{
-			Name: "devbox",
+			Name: "workspace",
 			Mounts: []*api.Mount{
-				{Destination: "/mnt/.devbox-rootdisk", Source: "/var/lib/kubelet/pods/u1/volumes/csi/pvc1/mount"},
+				{Destination: "/mnt/.overlay-rootdisk", Source: "/var/lib/kubelet/pods/u1/volumes/csi/pvc1/mount"},
 				{Destination: "/dev/shm", Source: "/var/lib/kubelet/pods/u1/volumes/empty-dir/shm"},
 			},
 			Linux: &api.LinuxContainer{
@@ -174,12 +171,12 @@ func TestPluginCreateContainer(t *testing.T) {
 		}
 		removed := false
 		for _, m := range adj.GetMounts() {
-			if dst, ok := m.IsMarkedForRemoval(); ok && dst == "/mnt/.devbox-rootdisk" {
+			if dst, ok := m.IsMarkedForRemoval(); ok && dst == "/mnt/.overlay-rootdisk" {
 				removed = true
 			}
 		}
 		if !removed {
-			t.Fatalf("expected /mnt/.devbox-rootdisk to be marked for removal, mounts=%+v", adj.GetMounts())
+			t.Fatalf("expected /mnt/.overlay-rootdisk to be marked for removal, mounts=%+v", adj.GetMounts())
 		}
 		hooks := adj.GetHooks().GetCreateContainer()
 		if len(hooks) != 1 {
@@ -230,10 +227,10 @@ func TestPluginCreateContainer(t *testing.T) {
 			Namespace: "default",
 			Name:      "missing",
 			Annotations: map[string]string{
-				AnnotationMountPrefix + "devbox": "/mnt/.devbox-rootdisk",
+				AnnotationMountPrefix + "workspace": "/mnt/.overlay-rootdisk",
 			},
 		}
-		if _, _, err := p.CreateContainer(t.Context(), pod, &api.Container{Name: "devbox"}); err == nil {
+		if _, _, err := p.CreateContainer(t.Context(), pod, &api.Container{Name: "workspace"}); err == nil {
 			t.Fatal("expected error when volume mount is missing")
 		}
 	})
@@ -251,8 +248,8 @@ func TestAdversarialAnnotationAndMountValidation(t *testing.T) {
 	}
 	for _, bad := range badMountPaths {
 		if _, err := ParseContainerConfig(map[string]string{
-			AnnotationMountPrefix + "devbox": bad,
-		}, "devbox"); err == nil {
+			AnnotationMountPrefix + "workspace": bad,
+		}, "workspace"); err == nil {
 			t.Fatalf("ParseContainerConfig accepted malicious mount %q", bad)
 		}
 	}
@@ -265,9 +262,9 @@ func TestAdversarialAnnotationAndMountValidation(t *testing.T) {
 	}
 	for _, bad := range badBaseImages {
 		if _, err := ParseContainerConfig(map[string]string{
-			AnnotationMountPrefix + "devbox":     "/mnt/root",
-			AnnotationBaseImagePrefix + "devbox": bad,
-		}, "devbox"); err == nil {
+			AnnotationMountPrefix + "workspace":     "/mnt/root",
+			AnnotationBaseImagePrefix + "workspace": bad,
+		}, "workspace"); err == nil {
 			t.Fatalf("ParseContainerConfig accepted malicious base-image %q", bad)
 		}
 	}
@@ -285,9 +282,9 @@ func TestAdversarialAnnotationAndMountValidation(t *testing.T) {
 	}
 	for _, bad := range badDigests {
 		if _, err := ParseContainerConfig(map[string]string{
-			AnnotationMountPrefix + "devbox":      "/mnt/root",
-			AnnotationBaseDigestPrefix + "devbox": bad,
-		}, "devbox"); err == nil {
+			AnnotationMountPrefix + "workspace":      "/mnt/root",
+			AnnotationBaseDigestPrefix + "workspace": bad,
+		}, "workspace"); err == nil {
 			t.Fatalf("ParseContainerConfig accepted malicious base-digest %q", bad)
 		}
 	}
@@ -305,13 +302,13 @@ func TestAdversarialAnnotationAndMountValidation(t *testing.T) {
 			Namespace: "default",
 			Name:      "evil",
 			Annotations: map[string]string{
-				AnnotationMountPrefix + "devbox": "/mnt/.devbox-rootdisk",
+				AnnotationMountPrefix + "workspace": "/mnt/.overlay-rootdisk",
 			},
 		}
 		ctr := &api.Container{
-			Name: "devbox",
+			Name: "workspace",
 			Mounts: []*api.Mount{
-				{Destination: "/mnt/.devbox-rootdisk", Source: badSrc},
+				{Destination: "/mnt/.overlay-rootdisk", Source: badSrc},
 			},
 		}
 		if _, _, err := p.CreateContainer(t.Context(), pod, ctr); err == nil {
@@ -323,13 +320,13 @@ func TestAdversarialAnnotationAndMountValidation(t *testing.T) {
 		pod := &api.PodSandbox{
 			Namespace:   "default",
 			Name:        "ro-disk",
-			Annotations: map[string]string{AnnotationMountPrefix + "devbox": "/mnt/.devbox-rootdisk"},
+			Annotations: map[string]string{AnnotationMountPrefix + "workspace": "/mnt/.overlay-rootdisk"},
 		}
 		ctr := &api.Container{
-			Name: "devbox",
+			Name: "workspace",
 			Mounts: []*api.Mount{
 				{
-					Destination: "/mnt/.devbox-rootdisk",
+					Destination: "/mnt/.overlay-rootdisk",
 					Source:      "/var/lib/kubelet/pods/u1/volumes/csi/pvc1/mount",
 					Options:     []string{"rbind", "ro"},
 				},
@@ -346,12 +343,12 @@ func TestAdversarialAnnotationAndMountValidation(t *testing.T) {
 			pod := &api.PodSandbox{
 				Namespace:   "default",
 				Name:        "hook-test",
-				Annotations: map[string]string{AnnotationMountPrefix + "devbox": "/mnt/.devbox-rootdisk"},
+				Annotations: map[string]string{AnnotationMountPrefix + "workspace": "/mnt/.overlay-rootdisk"},
 			}
 			ctr := &api.Container{
-				Name: "devbox",
+				Name: "workspace",
 				Mounts: []*api.Mount{
-					{Destination: "/mnt/.devbox-rootdisk", Source: "/var/lib/kubelet/pods/u1/volumes/csi/pvc1/mount"},
+					{Destination: "/mnt/.overlay-rootdisk", Source: "/var/lib/kubelet/pods/u1/volumes/csi/pvc1/mount"},
 				},
 			}
 			if _, _, err := badPlugin.CreateContainer(t.Context(), pod, ctr); err == nil {
@@ -364,13 +361,13 @@ func TestAdversarialAnnotationAndMountValidation(t *testing.T) {
 		pod := &api.PodSandbox{
 			Namespace:   "default",
 			Name:        "img-ctrl",
-			Annotations: map[string]string{AnnotationMountPrefix + "devbox": "/mnt/.devbox-rootdisk"},
+			Annotations: map[string]string{AnnotationMountPrefix + "workspace": "/mnt/.overlay-rootdisk"},
 		}
 		ctr := &api.Container{
-			Name:        "devbox",
+			Name:        "workspace",
 			Annotations: map[string]string{"io.kubernetes.cri.image-name": "ubuntu:24.04\n--evil"},
 			Mounts: []*api.Mount{
-				{Destination: "/mnt/.devbox-rootdisk", Source: "/var/lib/kubelet/pods/u1/volumes/csi/pvc1/mount"},
+				{Destination: "/mnt/.overlay-rootdisk", Source: "/var/lib/kubelet/pods/u1/volumes/csi/pvc1/mount"},
 			},
 		}
 		if _, _, err := p.CreateContainer(t.Context(), pod, ctr); err == nil {
@@ -406,20 +403,40 @@ func TestDirectChildMountsFromReaderConsistency(t *testing.T) {
 104 100 8:1 /etc/hosts ` + rootfs + `/etc/hosts rw - ext4 /dev/sda1 rw
 200 22 0:60 / /var/lib/kubelet/pods/other/mount rw - tmpfs tmpfs rw
 `
-	entries, err := ParseMountInfo(strings.NewReader(sample))
-	if err != nil {
-		t.Fatalf("ParseMountInfo: %v", err)
-	}
-	wantID, wantChildren, err := DirectChildMounts(entries, rootfs)
-	if err != nil {
-		t.Fatalf("DirectChildMounts: %v", err)
-	}
 	gotID, gotChildren, err := DirectChildMountsFromReader(strings.NewReader(sample), rootfs)
 	if err != nil {
 		t.Fatalf("DirectChildMountsFromReader: %v", err)
 	}
-	if gotID != wantID || !slices.Equal(gotChildren, wantChildren) {
-		t.Fatalf("mismatch:\ngot=(%d, %+v)\nwant=(%d, %+v)", gotID, gotChildren, wantID, wantChildren)
+	var got []string
+	for _, c := range gotChildren {
+		got = append(got, c.Target)
+	}
+	want := []string{rootfs + "/etc/hosts", rootfs + "/mnt/with space", rootfs + "/proc"}
+	if gotID != 100 || !slices.Equal(got, want) {
+		t.Fatalf("got (%d, %v), want (100, %v)", gotID, got, want)
+	}
+
+	// Shadowed mounts (same target or an ancestor mounted later) are dropped.
+	shadowed := `
+100 22 0:50 / ` + rootfs + ` rw - overlay overlay rw
+101 100 0:51 / ` + rootfs + `/etc/hosts rw - tmpfs tmpfs rw
+102 100 0:52 / ` + rootfs + `/etc/hosts rw - tmpfs tmpfs rw
+103 100 0:53 / ` + rootfs + `/a/b rw - tmpfs tmpfs rw
+104 100 0:54 / ` + rootfs + `/a rw - tmpfs tmpfs rw
+105 100 0:55 / ` + rootfs + `/ab rw - tmpfs tmpfs rw
+106 100 0:56 / ` + rootfs + `/c rw - tmpfs tmpfs rw
+107 100 0:57 / ` + rootfs + `/c/d rw - tmpfs tmpfs rw
+`
+	_, children, err := DirectChildMountsFromReader(strings.NewReader(shadowed), rootfs)
+	if err != nil {
+		t.Fatalf("DirectChildMountsFromReader(shadowed): %v", err)
+	}
+	var ids []int
+	for _, c := range children {
+		ids = append(ids, c.MountID)
+	}
+	if want := []int{104, 105, 106, 107, 102}; !slices.Equal(ids, want) {
+		t.Fatalf("shadow filtering ids = %v, want %v", ids, want)
 	}
 
 	// Reject NUL byte escapes and overflowing mount IDs.
@@ -428,9 +445,6 @@ func TestDirectChildMountsFromReaderConsistency(t *testing.T) {
 		"9999999999999999999999999999 22 0:50 / " + rootfs + " rw - tmpfs tmpfs rw",
 	}
 	for _, bad := range badSamples {
-		if _, err := ParseMountInfo(strings.NewReader(bad)); err == nil {
-			t.Fatalf("ParseMountInfo accepted malformed line %q", bad)
-		}
 		if _, _, err := DirectChildMountsFromReader(strings.NewReader(bad), rootfs); err == nil {
 			t.Fatalf("DirectChildMountsFromReader accepted malformed line %q", bad)
 		}
@@ -506,15 +520,15 @@ func TestParseByteSize(t *testing.T) {
 func TestParseV2Annotations(t *testing.T) {
 	t.Run("parses all v0.2 annotations", func(t *testing.T) {
 		cfg, err := ParseContainerConfig(map[string]string{
-			AnnotationMountPrefix + "devbox":            "/mnt/.devbox-rootdisk",
-			AnnotationResetGenerationPrefix + "devbox":  "gen-2026-01",
-			AnnotationOnDigestMismatchPrefix + "devbox": "reset",
-			AnnotationShmSizePrefix + "devbox":          "256Mi",
-			AnnotationEphemeralPathsPrefix + "devbox":   "/tmp, /var/cache , /tmp/",
-			AnnotationLowerMountsPrefix + "devbox":      "/opt/sdk/,/opt/models,/opt/sdk",
-			AnnotationSubDirPrefix + "devbox":           "team-a/ws-1",
-			AnnotationVolatilePrefix + "devbox":         "true",
-		}, "devbox")
+			AnnotationMountPrefix + "workspace":            "/mnt/.overlay-rootdisk",
+			AnnotationResetGenerationPrefix + "workspace":  "gen-2026-01",
+			AnnotationOnDigestMismatchPrefix + "workspace": "reset",
+			AnnotationShmSizePrefix + "workspace":          "256Mi",
+			AnnotationEphemeralPathsPrefix + "workspace":   "/tmp, /var/cache , /tmp/",
+			AnnotationLowerMountsPrefix + "workspace":      "/opt/sdk/,/opt/models,/opt/sdk",
+			AnnotationSubDirPrefix + "workspace":           "team-a/ws-1",
+			AnnotationVolatilePrefix + "workspace":         "true",
+		}, "workspace")
 		if err != nil {
 			t.Fatalf("ParseContainerConfig: %v", err)
 		}
@@ -531,8 +545,8 @@ func TestParseV2Annotations(t *testing.T) {
 
 	t.Run("defaults on-digest-mismatch to fail", func(t *testing.T) {
 		cfg, err := ParseContainerConfig(map[string]string{
-			AnnotationMountPrefix + "devbox": "/mnt/.devbox-rootdisk",
-		}, "devbox")
+			AnnotationMountPrefix + "workspace": "/mnt/.overlay-rootdisk",
+		}, "workspace")
 		if err != nil {
 			t.Fatalf("ParseContainerConfig: %v", err)
 		}
@@ -543,18 +557,18 @@ func TestParseV2Annotations(t *testing.T) {
 
 	t.Run("rejects mutually exclusive shm-size and shm-size-percent", func(t *testing.T) {
 		if _, err := ParseContainerConfig(map[string]string{
-			AnnotationMountPrefix + "devbox":          "/mnt/.devbox-rootdisk",
-			AnnotationShmSizePrefix + "devbox":        "64Mi",
-			AnnotationShmSizePercentPrefix + "devbox": "50",
-		}, "devbox"); err == nil {
+			AnnotationMountPrefix + "workspace":          "/mnt/.overlay-rootdisk",
+			AnnotationShmSizePrefix + "workspace":        "64Mi",
+			AnnotationShmSizePercentPrefix + "workspace": "50",
+		}, "workspace"); err == nil {
 			t.Fatal("expected mutual exclusion error for shm-size and shm-size-percent")
 		}
 		// Empty shm-size-percent alongside valid shm-size is allowed.
 		cfg, err := ParseContainerConfig(map[string]string{
-			AnnotationMountPrefix + "devbox":          "/mnt/.devbox-rootdisk",
-			AnnotationShmSizePrefix + "devbox":        "64Mi",
-			AnnotationShmSizePercentPrefix + "devbox": "",
-		}, "devbox")
+			AnnotationMountPrefix + "workspace":          "/mnt/.overlay-rootdisk",
+			AnnotationShmSizePrefix + "workspace":        "64Mi",
+			AnnotationShmSizePercentPrefix + "workspace": "",
+		}, "workspace")
 		if err != nil || cfg.ShmSizeBytes != 64<<20 {
 			t.Fatalf("got (%+v, %v), want 64Mi", cfg, err)
 		}
@@ -562,16 +576,16 @@ func TestParseV2Annotations(t *testing.T) {
 
 	t.Run("validates reset-generation", func(t *testing.T) {
 		if _, err := ParseContainerConfig(map[string]string{
-			AnnotationMountPrefix + "devbox":           "/mnt/r",
-			AnnotationResetGenerationPrefix + "devbox": strings.Repeat("a", 128),
-		}, "devbox"); err != nil {
+			AnnotationMountPrefix + "workspace":           "/mnt/r",
+			AnnotationResetGenerationPrefix + "workspace": strings.Repeat("a", 128),
+		}, "workspace"); err != nil {
 			t.Fatalf("128-char reset-generation rejected: %v", err)
 		}
 		for _, bad := range []string{"gen 1", "gen\t1", "gen\n1", "gen\x001", strings.Repeat("a", 129)} {
 			if _, err := ParseContainerConfig(map[string]string{
-				AnnotationMountPrefix + "devbox":           "/mnt/r",
-				AnnotationResetGenerationPrefix + "devbox": bad,
-			}, "devbox"); err == nil {
+				AnnotationMountPrefix + "workspace":           "/mnt/r",
+				AnnotationResetGenerationPrefix + "workspace": bad,
+			}, "workspace"); err == nil {
 				t.Fatalf("expected error for reset-generation %q", bad)
 			}
 		}
@@ -580,18 +594,18 @@ func TestParseV2Annotations(t *testing.T) {
 	t.Run("validates on-digest-mismatch", func(t *testing.T) {
 		for _, okVal := range []string{"fail", "reset", "allow"} {
 			cfg, err := ParseContainerConfig(map[string]string{
-				AnnotationMountPrefix + "devbox":            "/mnt/r",
-				AnnotationOnDigestMismatchPrefix + "devbox": okVal,
-			}, "devbox")
+				AnnotationMountPrefix + "workspace":            "/mnt/r",
+				AnnotationOnDigestMismatchPrefix + "workspace": okVal,
+			}, "workspace")
 			if err != nil || cfg.OnDigestMismatch != okVal {
 				t.Fatalf("got (%+v, %v), want %q", cfg, err, okVal)
 			}
 		}
 		for _, bad := range []string{"ignore", "FAIL", "reset\n", "allow\x00"} {
 			if _, err := ParseContainerConfig(map[string]string{
-				AnnotationMountPrefix + "devbox":            "/mnt/r",
-				AnnotationOnDigestMismatchPrefix + "devbox": bad,
-			}, "devbox"); err == nil {
+				AnnotationMountPrefix + "workspace":            "/mnt/r",
+				AnnotationOnDigestMismatchPrefix + "workspace": bad,
+			}, "workspace"); err == nil {
 				t.Fatalf("expected error for on-digest-mismatch %q", bad)
 			}
 		}
@@ -602,19 +616,19 @@ func TestParseV2Annotations(t *testing.T) {
 			"/tmp,", ",/tmp", "/tmp,,/var/tmp", "/tmp, ,/var/tmp",
 			"relative", "/a/../b", "/a:b", `/a\b`, "/tmp\n/var",
 			"/dev/shm", "/proc/self", "/sys/fs", "/etc/hosts", "/etc/resolv.conf", "/etc/hostname",
-			"/mnt/.devbox-rootdisk",
+			"/mnt/.overlay-rootdisk",
 		}
 		for _, bad := range badCSV {
 			if _, err := ParseContainerConfig(map[string]string{
-				AnnotationMountPrefix + "devbox":          "/mnt/.devbox-rootdisk",
-				AnnotationEphemeralPathsPrefix + "devbox": bad,
-			}, "devbox"); err == nil {
+				AnnotationMountPrefix + "workspace":          "/mnt/.overlay-rootdisk",
+				AnnotationEphemeralPathsPrefix + "workspace": bad,
+			}, "workspace"); err == nil {
 				t.Fatalf("ephemeral-paths accepted %q", bad)
 			}
 			if _, err := ParseContainerConfig(map[string]string{
-				AnnotationMountPrefix + "devbox":       "/mnt/.devbox-rootdisk",
-				AnnotationLowerMountsPrefix + "devbox": bad,
-			}, "devbox"); err == nil {
+				AnnotationMountPrefix + "workspace":       "/mnt/.overlay-rootdisk",
+				AnnotationLowerMountsPrefix + "workspace": bad,
+			}, "workspace"); err == nil {
 				t.Fatalf("lower-mounts accepted %q", bad)
 			}
 		}
@@ -628,34 +642,34 @@ func TestParseV2Annotations(t *testing.T) {
 			eph33 = append(eph33, p)
 		}
 		if cfg, err := ParseContainerConfig(map[string]string{
-			AnnotationMountPrefix + "devbox":          "/mnt/.devbox-rootdisk",
-			AnnotationEphemeralPathsPrefix + "devbox": strings.Join(eph32, ","),
-		}, "devbox"); err != nil || len(cfg.EphemeralPaths) != 32 {
+			AnnotationMountPrefix + "workspace":          "/mnt/.overlay-rootdisk",
+			AnnotationEphemeralPathsPrefix + "workspace": strings.Join(eph32, ","),
+		}, "workspace"); err != nil || len(cfg.EphemeralPaths) != 32 {
 			t.Fatalf("32 ephemeral-paths failed: (%+v, %v)", cfg, err)
 		}
 		if _, err := ParseContainerConfig(map[string]string{
-			AnnotationMountPrefix + "devbox":          "/mnt/.devbox-rootdisk",
-			AnnotationEphemeralPathsPrefix + "devbox": strings.Join(eph33, ","),
-		}, "devbox"); err == nil {
+			AnnotationMountPrefix + "workspace":          "/mnt/.overlay-rootdisk",
+			AnnotationEphemeralPathsPrefix + "workspace": strings.Join(eph33, ","),
+		}, "workspace"); err == nil {
 			t.Fatal("expected error for > 32 ephemeral-paths")
 		}
 
 		if cfg, err := ParseContainerConfig(map[string]string{
-			AnnotationMountPrefix + "devbox":       "/mnt/.devbox-rootdisk",
-			AnnotationLowerMountsPrefix + "devbox": strings.Join(eph32[:16], ","),
-		}, "devbox"); err != nil || len(cfg.LowerMounts) != 16 {
+			AnnotationMountPrefix + "workspace":       "/mnt/.overlay-rootdisk",
+			AnnotationLowerMountsPrefix + "workspace": strings.Join(eph32[:16], ","),
+		}, "workspace"); err != nil || len(cfg.LowerMounts) != 16 {
 			t.Fatalf("16 lower-mounts failed: (%+v, %v)", cfg, err)
 		}
 		if _, err := ParseContainerConfig(map[string]string{
-			AnnotationMountPrefix + "devbox":       "/mnt/.devbox-rootdisk",
-			AnnotationLowerMountsPrefix + "devbox": strings.Join(eph32[:17], ","),
-		}, "devbox"); err == nil {
+			AnnotationMountPrefix + "workspace":       "/mnt/.overlay-rootdisk",
+			AnnotationLowerMountsPrefix + "workspace": strings.Join(eph32[:17], ","),
+		}, "workspace"); err == nil {
 			t.Fatal("expected error for > 16 lower-mounts")
 		}
 	})
 
 	t.Run("validates subdir and ValidateSubDir", func(t *testing.T) {
-		for _, okDir := range []string{"ws1", "team-a/devbox", ".hidden/dir", "..foo", strings.Repeat("a", 256)} {
+		for _, okDir := range []string{"ws1", "team-a/app", ".hidden/dir", "..foo", strings.Repeat("a", 256)} {
 			if err := ValidateSubDir(okDir); err != nil {
 				t.Fatalf("ValidateSubDir(%q) unexpected error: %v", okDir, err)
 			}
@@ -669,9 +683,9 @@ func TestParseV2Annotations(t *testing.T) {
 				t.Fatalf("ValidateSubDir(%q) expected error", bad)
 			}
 			if _, err := ParseContainerConfig(map[string]string{
-				AnnotationMountPrefix + "devbox":  "/mnt/r",
-				AnnotationSubDirPrefix + "devbox": bad,
-			}, "devbox"); err == nil {
+				AnnotationMountPrefix + "workspace":  "/mnt/r",
+				AnnotationSubDirPrefix + "workspace": bad,
+			}, "workspace"); err == nil {
 				t.Fatalf("ParseContainerConfig accepted bad subdir %q", bad)
 			}
 		}
@@ -679,17 +693,17 @@ func TestParseV2Annotations(t *testing.T) {
 
 	t.Run("validates volatile", func(t *testing.T) {
 		cfg, err := ParseContainerConfig(map[string]string{
-			AnnotationMountPrefix + "devbox":    "/mnt/r",
-			AnnotationVolatilePrefix + "devbox": "true",
-		}, "devbox")
+			AnnotationMountPrefix + "workspace":    "/mnt/r",
+			AnnotationVolatilePrefix + "workspace": "true",
+		}, "workspace")
 		if err != nil || !cfg.Volatile {
 			t.Fatalf("got (%+v, %v), want Volatile=true", cfg, err)
 		}
 		for _, bad := range []string{"yes", "2", "true\n", "false\x00"} {
 			if _, err := ParseContainerConfig(map[string]string{
-				AnnotationMountPrefix + "devbox":    "/mnt/r",
-				AnnotationVolatilePrefix + "devbox": bad,
-			}, "devbox"); err == nil {
+				AnnotationMountPrefix + "workspace":    "/mnt/r",
+				AnnotationVolatilePrefix + "workspace": bad,
+			}, "workspace"); err == nil {
 				t.Fatalf("expected error for volatile %q", bad)
 			}
 		}
@@ -744,25 +758,25 @@ func TestPluginV2Features(t *testing.T) {
 		}
 		pod := &api.PodSandbox{
 			Namespace: "team-a",
-			Name:      "devbox-1",
+			Name:      "ws-1",
 			Annotations: map[string]string{
-				AnnotationMountPrefix + "devbox":            "/mnt/.devbox-rootdisk",
-				AnnotationSubDirPrefix + "devbox":           "team-a/ws-1",
-				AnnotationLowerMountsPrefix + "devbox":      "/opt/sdk,/opt/models",
-				AnnotationEphemeralPathsPrefix + "devbox":   "/tmp,/var/cache,/already",
-				AnnotationResetPrefix + "devbox":            "true",
-				AnnotationResetGenerationPrefix + "devbox":  "gen-2",
-				AnnotationOnDigestMismatchPrefix + "devbox": "allow",
-				AnnotationVolatilePrefix + "devbox":         "true",
-				AnnotationShmSizePrefix + "devbox":          "128Mi",
-				AnnotationBaseImagePrefix + "devbox":        "ubuntu:24.04",
-				AnnotationBaseDigestPrefix + "devbox":       "sha256:beef",
+				AnnotationMountPrefix + "workspace":            "/mnt/.overlay-rootdisk",
+				AnnotationSubDirPrefix + "workspace":           "team-a/ws-1",
+				AnnotationLowerMountsPrefix + "workspace":      "/opt/sdk,/opt/models",
+				AnnotationEphemeralPathsPrefix + "workspace":   "/tmp,/var/cache,/already",
+				AnnotationResetPrefix + "workspace":            "true",
+				AnnotationResetGenerationPrefix + "workspace":  "gen-2",
+				AnnotationOnDigestMismatchPrefix + "workspace": "allow",
+				AnnotationVolatilePrefix + "workspace":         "true",
+				AnnotationShmSizePrefix + "workspace":          "128Mi",
+				AnnotationBaseImagePrefix + "workspace":        "ubuntu:24.04",
+				AnnotationBaseDigestPrefix + "workspace":       "sha256:beef",
 			},
 		}
 		ctr := &api.Container{
-			Name: "devbox",
+			Name: "workspace",
 			Mounts: []*api.Mount{
-				{Destination: "/mnt/.devbox-rootdisk", Source: "/var/lib/kubelet/pods/u1/volumes/csi/root/mount"},
+				{Destination: "/mnt/.overlay-rootdisk", Source: "/var/lib/kubelet/pods/u1/volumes/csi/root/mount"},
 				{Destination: "/opt/sdk", Source: "/var/lib/kubelet/pods/u1/volumes/csi/sdk/mount", Options: []string{"ro", "rbind"}},
 				{Destination: "/opt/models", Source: "/var/lib/kubelet/pods/u1/volumes/csi/models/mount", Options: []string{"ro"}},
 				{Destination: "/already", Source: "/var/lib/kubelet/pods/u1/volumes/empty-dir/already"},
@@ -788,7 +802,7 @@ func TestPluginV2Features(t *testing.T) {
 				addedTmpfs = append(addedTmpfs, mnt.GetDestination())
 			}
 		}
-		if !slices.Equal(removed, []string{"/mnt/.devbox-rootdisk", "/opt/sdk", "/opt/models"}) {
+		if !slices.Equal(removed, []string{"/mnt/.overlay-rootdisk", "/opt/sdk", "/opt/models"}) {
 			t.Fatalf("removed mounts = %v", removed)
 		}
 		if !slices.Equal(addedTmpfs, []string{"/tmp", "/var/cache"}) {
@@ -920,20 +934,6 @@ func TestPluginV2Features(t *testing.T) {
 		if !strings.Contains(out, "level=WARN") || !strings.Contains(out, "memory limit") {
 			t.Fatalf("expected WARN about memory limit, got %q", out)
 		}
-
-		var logfMsgs []string
-		pLogf := &Plugin{
-			HookPath: DefaultHookPath,
-			Logf: func(format string, args ...any) {
-				logfMsgs = append(logfMsgs, format)
-			},
-		}
-		if _, _, err := pLogf.CreateContainer(t.Context(), pod, ctr); err != nil {
-			t.Fatalf("CreateContainer(Logf): %v", err)
-		}
-		if len(logfMsgs) == 0 || !strings.Contains(logfMsgs[0], "WARN") || !strings.Contains(logfMsgs[0], "memory limit") {
-			t.Fatalf("expected Logf WARN about memory limit, got %v", logfMsgs)
-		}
 	})
 
 	t.Run("CRI-O image annotation fallbacks and control char rejection", func(t *testing.T) {
@@ -1004,7 +1004,7 @@ func TestPluginV2Features(t *testing.T) {
 func TestPluginPolicyEnforcement(t *testing.T) {
 	baseCtr := func() *api.Container {
 		return &api.Container{
-			Name: "devbox",
+			Name: "workspace",
 			Mounts: []*api.Mount{
 				{Destination: "/mnt/root", Source: "/var/lib/kubelet/pods/u1/volumes/csi/pvc1/mount"},
 				{Destination: "/opt/sdk", Source: "/var/lib/kubelet/pods/u1/volumes/csi/sdk/mount", Options: []string{"ro"}},
@@ -1027,7 +1027,7 @@ func TestPluginPolicyEnforcement(t *testing.T) {
 		podExcluded := &api.PodSandbox{
 			Namespace:   "kube-system",
 			Name:        "p1",
-			Annotations: map[string]string{AnnotationMountPrefix + "devbox": "/mnt/root"},
+			Annotations: map[string]string{AnnotationMountPrefix + "workspace": "/mnt/root"},
 		}
 		if _, _, err := p.CreateContainer(t.Context(), podExcluded, baseCtr()); err == nil {
 			t.Fatal("expected excluded namespace kube-system to be rejected")
@@ -1037,7 +1037,7 @@ func TestPluginPolicyEnforcement(t *testing.T) {
 		podOther := &api.PodSandbox{
 			Namespace:   "default",
 			Name:        "p2",
-			Annotations: map[string]string{AnnotationMountPrefix + "devbox": "/mnt/root"},
+			Annotations: map[string]string{AnnotationMountPrefix + "workspace": "/mnt/root"},
 		}
 		if _, _, err := p.CreateContainer(t.Context(), podOther, baseCtr()); err == nil {
 			t.Fatal("expected non-allowed namespace default to be rejected")
@@ -1047,7 +1047,7 @@ func TestPluginPolicyEnforcement(t *testing.T) {
 		podOK := &api.PodSandbox{
 			Namespace:   "team-a",
 			Name:        "p3",
-			Annotations: map[string]string{AnnotationMountPrefix + "devbox": "/mnt/root"},
+			Annotations: map[string]string{AnnotationMountPrefix + "workspace": "/mnt/root"},
 		}
 		if _, _, err := p.CreateContainer(t.Context(), podOK, baseCtr()); err != nil {
 			t.Fatalf("expected allowed namespace team-a to succeed: %v", err)
@@ -1059,9 +1059,7 @@ func TestPluginPolicyEnforcement(t *testing.T) {
 			t.Fatalf("non-opted-in pod should pass through: (%v, %v, %v)", adj, upd, err)
 		}
 
-		rec := httptest.NewRecorder()
-		m.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
-		body := rec.Body.String()
+		body := string(m.AppendPrometheus(nil))
 		for _, want := range []string{
 			`overlay_nri_create_container_total{result="rejected"} 2`,
 			`overlay_nri_create_container_total{result="injected"} 1`,
@@ -1086,10 +1084,10 @@ func TestPluginPolicyEnforcement(t *testing.T) {
 		podBadRoot := &api.PodSandbox{
 			Namespace:   "default",
 			Name:        "bad-root",
-			Annotations: map[string]string{AnnotationMountPrefix + "devbox": "/mnt/root"},
+			Annotations: map[string]string{AnnotationMountPrefix + "workspace": "/mnt/root"},
 		}
 		ctrBadRoot := &api.Container{
-			Name: "devbox",
+			Name: "workspace",
 			Mounts: []*api.Mount{
 				{Destination: "/mnt/root", Source: "/var/lib/kubelet/pods-evil/u1/mount"},
 			},
@@ -1103,12 +1101,12 @@ func TestPluginPolicyEnforcement(t *testing.T) {
 			Namespace: "default",
 			Name:      "bad-lower",
 			Annotations: map[string]string{
-				AnnotationMountPrefix + "devbox":       "/mnt/root",
-				AnnotationLowerMountsPrefix + "devbox": "/opt/sdk",
+				AnnotationMountPrefix + "workspace":       "/mnt/root",
+				AnnotationLowerMountsPrefix + "workspace": "/opt/sdk",
 			},
 		}
 		ctrBadLower := &api.Container{
-			Name: "devbox",
+			Name: "workspace",
 			Mounts: []*api.Mount{
 				{Destination: "/mnt/root", Source: "/var/lib/kubelet/pods/u1/volumes/csi/pvc1/mount"},
 				{Destination: "/opt/sdk", Source: "/mnt/host-escape/sdk", Options: []string{"ro"}},
@@ -1132,14 +1130,12 @@ func TestMetrics(t *testing.T) {
 		nilMetrics.SetConnected(true)
 		nilMetrics.IncReconnect()
 		nilMetrics.ObserveCreateContainer(MetricResultInjected, time.Millisecond)
-		rec := httptest.NewRecorder()
-		nilMetrics.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
-		if rec.Code != http.StatusServiceUnavailable {
-			t.Fatalf("nil ServeHTTP status = %d, want 503", rec.Code)
+		if out := nilMetrics.AppendPrometheus([]byte("x")); string(out) != "x" {
+			t.Fatalf("nil AppendPrometheus = %q, want unchanged buffer", out)
 		}
 	})
 
-	t.Run("emits valid Prometheus 0.0.4 metrics and enforces HTTP method", func(t *testing.T) {
+	t.Run("emits valid Prometheus 0.0.4 metrics", func(t *testing.T) {
 		m := NewMetrics("0.2.0\"rc1\\\nline")
 		m.SetConnected(true)
 		m.IncReconnect()
@@ -1149,21 +1145,15 @@ func TestMetrics(t *testing.T) {
 		m.ObserveCreateContainer(MetricResultRejected, -5*time.Millisecond) // clamped to 0
 		m.ObserveCreateContainer(MetricResultInjected, 10*time.Second)
 
-		postRec := httptest.NewRecorder()
-		m.ServeHTTP(postRec, httptest.NewRequest(http.MethodPost, "/metrics", nil))
-		if postRec.Code != http.StatusMethodNotAllowed {
-			t.Fatalf("POST /metrics status = %d, want 405", postRec.Code)
+		if !strings.Contains(PrometheusContentType, "text/plain; version=0.0.4") {
+			t.Fatalf("PrometheusContentType = %q", PrometheusContentType)
 		}
-
-		rec := httptest.NewRecorder()
-		m.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
-		if rec.Code != http.StatusOK {
-			t.Fatalf("GET /metrics status = %d, want 200", rec.Code)
+		prefix := []byte("keep:")
+		out := m.AppendPrometheus(prefix)
+		if !strings.HasPrefix(string(out), "keep:") {
+			t.Fatalf("AppendPrometheus did not append to dst: %q", out[:16])
 		}
-		if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/plain; version=0.0.4") {
-			t.Fatalf("Content-Type = %q", ct)
-		}
-		body := rec.Body.String()
+		body := string(out[len(prefix):])
 		for _, want := range []string{
 			`overlay_nri_build_info{version="0.2.0\"rc1\\\nline"} 1`,
 			"overlay_nri_connected 1\n",
@@ -1184,14 +1174,12 @@ func TestMetrics(t *testing.T) {
 		}
 
 		m.SetConnected(false)
-		rec2 := httptest.NewRecorder()
-		m.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/metrics", nil))
-		if !strings.Contains(rec2.Body.String(), "overlay_nri_connected 0\n") {
-			t.Fatalf("expected connected=0 after SetConnected(false):\n%s", rec2.Body.String())
+		if out := string(m.AppendPrometheus(nil)); !strings.Contains(out, "overlay_nri_connected 0\n") {
+			t.Fatalf("expected connected=0 after SetConnected(false):\n%s", out)
 		}
 	})
 
-	t.Run("concurrent CreateContainer and ServeHTTP race safety", func(t *testing.T) {
+	t.Run("concurrent CreateContainer and AppendPrometheus race safety", func(t *testing.T) {
 		m := NewMetrics("0.2.0")
 		p := &Plugin{HookPath: DefaultHookPath, Metrics: m}
 		var wg sync.WaitGroup
@@ -1203,12 +1191,176 @@ func TestMetrics(t *testing.T) {
 					pod, ctr := makeBenchPodAndContainer(i%2 == 0, id*1000+i)
 					_, _, _ = p.CreateContainer(t.Context(), pod, ctr)
 					if i%20 == 0 {
-						rec := httptest.NewRecorder()
-						m.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+						_ = m.AppendPrometheus(nil)
 					}
 				}
 			}(g)
 		}
 		wg.Wait()
 	})
+}
+
+// TestAuditRegressions covers the control-plane fixes from the v0.3 audit.
+func TestAuditRegressions(t *testing.T) {
+	const rootSrc = "/var/lib/kubelet/pods/u1/volumes/csi/pvc1/mount"
+	pod := func(extra map[string]string) *api.PodSandbox {
+		ann := map[string]string{AnnotationMountPrefix + "app": "/mnt/root"}
+		maps.Copy(ann, extra)
+		return &api.PodSandbox{Namespace: "default", Name: "p", Annotations: ann}
+	}
+	ctr := func(mounts ...*api.Mount) *api.Container {
+		return &api.Container{
+			Name:   "app",
+			Mounts: append([]*api.Mount{{Destination: "/mnt/root", Source: rootSrc}}, mounts...),
+		}
+	}
+
+	t.Run("lower-mounts and ephemeral-paths must not collide", func(t *testing.T) {
+		for _, ann := range []map[string]string{
+			{AnnotationLowerMountsPrefix + "app": "/opt/sdk", AnnotationEphemeralPathsPrefix + "app": "/opt/sdk"},
+			{AnnotationEphemeralPathsPrefix + "app": "/var,/var/cache"},
+			{AnnotationEphemeralPathsPrefix + "app": "/mnt/root"},
+			{AnnotationLowerMountsPrefix + "app": "/mnt/root"},
+		} {
+			full := map[string]string{AnnotationMountPrefix + "app": "/mnt/root"}
+			maps.Copy(full, ann)
+			if _, err := ParseContainerConfig(full, "app"); err == nil {
+				t.Fatalf("expected conflict error for %v", ann)
+			}
+		}
+		// Disjoint paths remain valid.
+		if _, err := ParseContainerConfig(map[string]string{
+			AnnotationMountPrefix + "app":          "/mnt/root",
+			AnnotationLowerMountsPrefix + "app":    "/opt/sdk",
+			AnnotationEphemeralPathsPrefix + "app": "/tmp,/var/cache",
+		}, "app"); err != nil {
+			t.Fatalf("disjoint paths rejected: %v", err)
+		}
+	})
+
+	t.Run("lower sources must not overlap rootdisk or each other", func(t *testing.T) {
+		p := &Plugin{Logger: discardLogger()}
+		cases := map[string][]*api.Mount{
+			"equal to rootdisk": {{Destination: "/opt/a", Source: rootSrc}},
+			"inside rootdisk":   {{Destination: "/opt/a", Source: rootSrc + "/sub"}},
+			"contains rootdisk": {{Destination: "/opt/a", Source: "/var/lib/kubelet/pods/u1"}},
+			"duplicate sources": {{Destination: "/opt/a", Source: "/srv/sdk"}, {Destination: "/opt/b", Source: "/srv/sdk/"}},
+		}
+		for name, lowers := range cases {
+			dsts := make([]string, len(lowers))
+			for i, m := range lowers {
+				dsts[i] = m.Destination
+			}
+			_, _, err := p.CreateContainer(t.Context(), pod(map[string]string{AnnotationLowerMountsPrefix + "app": strings.Join(dsts, ",")}), ctr(lowers...))
+			if err == nil {
+				t.Fatalf("%s: expected rejection", name)
+			}
+		}
+		// Sibling sources are fine.
+		lowers := []*api.Mount{{Destination: "/opt/a", Source: "/srv/sdk-a"}, {Destination: "/opt/b", Source: "/srv/sdk-b"}}
+		if _, _, err := p.CreateContainer(t.Context(), pod(map[string]string{AnnotationLowerMountsPrefix + "app": "/opt/a,/opt/b"}), ctr(lowers...)); err != nil {
+			t.Fatalf("sibling lower sources rejected: %v", err)
+		}
+	})
+
+	t.Run("fallback image metadata is validated", func(t *testing.T) {
+		p := &Plugin{Logger: discardLogger()}
+		for name, img := range map[string]*api.Image{
+			"ref with space":     {Name: "ubuntu 24.04"},
+			"ref with newline":   {Name: "ubuntu\n--reset"},
+			"digest with slash":  {Name: "ubuntu", Digest: "sha256:ab/cd"},
+			"digest without alg": {Name: "ubuntu", Digest: "abcdef"},
+		} {
+			c := ctr()
+			c.Image = img
+			if _, _, err := p.CreateContainer(t.Context(), pod(nil), c); err == nil {
+				t.Fatalf("%s: expected rejection", name)
+			}
+		}
+	})
+
+	t.Run("hook timeout rounds up, is bounded, and hook env is fixed", func(t *testing.T) {
+		for _, tc := range []struct {
+			timeout time.Duration
+			want    int
+			budget  string
+		}{
+			{1500 * time.Millisecond, 2, "--cleanup-budget=1s"},
+			{time.Nanosecond, 1, "--cleanup-budget=500ms"},
+			{DefaultHookTimeout, 30, ""},
+			{0, 0, ""},
+		} {
+			p := &Plugin{HookTimeout: tc.timeout, Logger: discardLogger()}
+			adj, _, err := p.CreateContainer(t.Context(), pod(nil), ctr())
+			if err != nil {
+				t.Fatalf("timeout %s: %v", tc.timeout, err)
+			}
+			hook := adj.GetHooks().GetCreateContainer()[0]
+			got := 0
+			if hook.GetTimeout() != nil {
+				got = int(hook.GetTimeout().GetValue())
+			}
+			if got != tc.want {
+				t.Fatalf("timeout %s injected %d, want %d", tc.timeout, got, tc.want)
+			}
+			if !slices.Equal(hook.GetEnv(), []string{HookEnvPath}) {
+				t.Fatalf("hook env = %v, want only %q", hook.GetEnv(), HookEnvPath)
+			}
+			hasBudget := slices.ContainsFunc(hook.GetArgs(), func(a string) bool { return strings.HasPrefix(a, "--cleanup-budget=") })
+			if tc.budget == "" && hasBudget || tc.budget != "" && !slices.Contains(hook.GetArgs(), tc.budget) {
+				t.Fatalf("timeout %s args = %v, want budget %q", tc.timeout, hook.GetArgs(), tc.budget)
+			}
+		}
+		for _, bad := range []time.Duration{-time.Second, MaxHookTimeout + time.Second} {
+			p := &Plugin{HookTimeout: bad}
+			if _, _, err := p.CreateContainer(t.Context(), pod(nil), ctr()); err == nil {
+				t.Fatalf("timeout %s accepted", bad)
+			}
+		}
+	})
+
+	t.Run("custom annotation prefix", func(t *testing.T) {
+		p := &Plugin{AnnotationPrefix: "example.com/", Logger: discardLogger()}
+		c := ctr()
+		// Default-prefix annotations are ignored under a custom prefix.
+		if adj, _, err := p.CreateContainer(t.Context(), pod(nil), c); err != nil || adj != nil {
+			t.Fatalf("default prefix honored under custom prefix: (%v, %v)", adj, err)
+		}
+		custom := &api.PodSandbox{Namespace: "default", Name: "p", Annotations: map[string]string{
+			"example.com/mount.app": "/mnt/root",
+			"example.com/reset.app": "true",
+		}}
+		adj, _, err := p.CreateContainer(t.Context(), custom, c)
+		if err != nil || adj == nil || !slices.Contains(adj.GetHooks().GetCreateContainer()[0].GetArgs(), "--reset") {
+			t.Fatalf("custom prefix not honored: (%v, %v)", adj, err)
+		}
+		if _, _, err := (&Plugin{AnnotationPrefix: "Bad_Prefix"}).CreateContainer(t.Context(), custom, c); err == nil {
+			t.Fatal("invalid annotation prefix accepted")
+		}
+		for _, bad := range []string{"", "example.com", "-a.com/", "a..b/", "UPPER.com/", strings.Repeat("a", 250) + "/"} {
+			if ValidateAnnotationPrefix(bad) == nil {
+				t.Fatalf("ValidateAnnotationPrefix(%q) accepted", bad)
+			}
+		}
+		for _, good := range []string{DefaultAnnotationPrefix, "example.com/", "a/"} {
+			if err := ValidateAnnotationPrefix(good); err != nil {
+				t.Fatalf("ValidateAnnotationPrefix(%q): %v", good, err)
+			}
+		}
+	})
+
+	t.Run("strict subdir validation", func(t *testing.T) {
+		for _, bad := range []string{" a", "a ", "a\t", "a//b", "/a", "a/", "a/../b", ".", "..", "a/./b"} {
+			if ValidateSubDir(bad) == nil {
+				t.Fatalf("ValidateSubDir(%q) accepted", bad)
+			}
+		}
+	})
+}
+
+func discardLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
+
+func TestMain(m *testing.M) {
+	slog.SetDefault(discardLogger())
+	os.Exit(m.Run())
 }

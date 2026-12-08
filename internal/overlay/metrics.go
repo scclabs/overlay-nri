@@ -17,8 +17,6 @@ limitations under the License.
 package overlay
 
 import (
-	"io"
-	"net/http"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -45,7 +43,7 @@ var durationBucketLabels = [len(durationBuckets)]string{
 var promLabelEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`)
 
 // Metrics records lock-free Prometheus counters, gauges, and histograms for the
-// overlay-nri daemon and exposes them over HTTP in Prometheus 0.0.4 text format.
+// overlay-nri daemon and renders them in Prometheus 0.0.4 text format.
 // All methods are nil-safe on a *Metrics receiver.
 type Metrics struct {
 	version     string
@@ -114,85 +112,54 @@ func (m *Metrics) ObserveCreateContainer(result string, d time.Duration) {
 	m.durSumNanos.Add(uint64(d))
 }
 
-// ServeHTTP writes metrics in Prometheus text exposition format (version 0.0.4).
-func (m *Metrics) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if w == nil {
-		return
-	}
+// PrometheusContentType is the Content-Type of AppendPrometheus output.
+const PrometheusContentType = "text/plain; version=0.0.4; charset=utf-8"
+
+// AppendPrometheus appends all metrics in Prometheus text exposition format
+// (version 0.0.4) to dst. With a sufficiently large dst (about 2 KiB) it
+// performs zero heap allocations. A nil receiver appends nothing.
+func (m *Metrics) AppendPrometheus(dst []byte) []byte {
 	if m == nil {
-		http.Error(w, "metrics disabled", http.StatusServiceUnavailable)
-		return
+		return dst
 	}
-	if r != nil && r.Method != "" && r.Method != http.MethodGet && r.Method != http.MethodHead {
-		w.Header().Set("Allow", "GET, HEAD")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-
-	var sb strings.Builder
-	sb.Grow(1536)
-
-	sb.WriteString("# HELP overlay_nri_build_info Build information for overlay-nri.\n")
-	sb.WriteString("# TYPE overlay_nri_build_info gauge\n")
-	sb.WriteString(`overlay_nri_build_info{version="`)
-	sb.WriteString(m.version)
-	sb.WriteString("\"} 1\n")
-
-	sb.WriteString("# HELP overlay_nri_connected Whether the NRI plugin is connected to containerd (1=connected, 0=disconnected).\n")
-	sb.WriteString("# TYPE overlay_nri_connected gauge\n")
-	sb.WriteString("overlay_nri_connected ")
-	sb.WriteString(strconv.FormatInt(m.connected.Load(), 10))
-	sb.WriteByte('\n')
-
-	sb.WriteString("# HELP overlay_nri_reconnects_total Total number of NRI reconnect attempts.\n")
-	sb.WriteString("# TYPE overlay_nri_reconnects_total counter\n")
-	sb.WriteString("overlay_nri_reconnects_total ")
-	sb.WriteString(strconv.FormatUint(m.reconnects.Load(), 10))
-	sb.WriteByte('\n')
-
-	sb.WriteString("# HELP overlay_nri_create_container_total Total number of CreateContainer calls by result.\n")
-	sb.WriteString("# TYPE overlay_nri_create_container_total counter\n")
-	sb.WriteString(`overlay_nri_create_container_total{result="injected"} `)
-	sb.WriteString(strconv.FormatUint(m.injected.Load(), 10))
-	sb.WriteByte('\n')
-	sb.WriteString(`overlay_nri_create_container_total{result="passthrough"} `)
-	sb.WriteString(strconv.FormatUint(m.passthrough.Load(), 10))
-	sb.WriteByte('\n')
-	sb.WriteString(`overlay_nri_create_container_total{result="rejected"} `)
-	sb.WriteString(strconv.FormatUint(m.rejected.Load(), 10))
-	sb.WriteByte('\n')
-
-	var counts [len(durationBuckets) + 1]uint64
-	for i := range counts {
-		counts[i] = m.durBuckets[i].Load()
-	}
-	sumSecs := float64(m.durSumNanos.Load()) / float64(time.Second)
-
-	sb.WriteString("# HELP overlay_nri_create_container_duration_seconds Duration of CreateContainer handling in seconds.\n")
-	sb.WriteString("# TYPE overlay_nri_create_container_duration_seconds histogram\n")
+	b := append(dst, "# HELP overlay_nri_build_info Build information for overlay-nri.\n"+
+		"# TYPE overlay_nri_build_info gauge\n"+
+		`overlay_nri_build_info{version="`...)
+	b = append(b, m.version...)
+	b = append(b, "\"} 1\n"+
+		"# HELP overlay_nri_connected Whether the NRI plugin is connected to containerd (1=connected, 0=disconnected).\n"+
+		"# TYPE overlay_nri_connected gauge\n"+
+		"overlay_nri_connected "...)
+	b = strconv.AppendInt(b, m.connected.Load(), 10)
+	b = append(b, "\n# HELP overlay_nri_reconnects_total Total number of NRI reconnect attempts.\n"+
+		"# TYPE overlay_nri_reconnects_total counter\n"+
+		"overlay_nri_reconnects_total "...)
+	b = strconv.AppendUint(b, m.reconnects.Load(), 10)
+	b = append(b, "\n# HELP overlay_nri_create_container_total Total number of CreateContainer calls by result.\n"+
+		"# TYPE overlay_nri_create_container_total counter\n"+
+		`overlay_nri_create_container_total{result="injected"} `...)
+	b = strconv.AppendUint(b, m.injected.Load(), 10)
+	b = append(b, "\n"+`overlay_nri_create_container_total{result="passthrough"} `...)
+	b = strconv.AppendUint(b, m.passthrough.Load(), 10)
+	b = append(b, "\n"+`overlay_nri_create_container_total{result="rejected"} `...)
+	b = strconv.AppendUint(b, m.rejected.Load(), 10)
+	b = append(b, "\n# HELP overlay_nri_create_container_duration_seconds Duration of CreateContainer handling in seconds.\n"+
+		"# TYPE overlay_nri_create_container_duration_seconds histogram\n"...)
 	var cum uint64
 	for i := range durationBuckets {
-		cum += counts[i]
-		sb.WriteString(`overlay_nri_create_container_duration_seconds_bucket{le="`)
-		sb.WriteString(durationBucketLabels[i])
-		sb.WriteString(`"} `)
-		sb.WriteString(strconv.FormatUint(cum, 10))
-		sb.WriteByte('\n')
+		cum += m.durBuckets[i].Load()
+		b = append(b, `overlay_nri_create_container_duration_seconds_bucket{le="`...)
+		b = append(b, durationBucketLabels[i]...)
+		b = append(b, `"} `...)
+		b = strconv.AppendUint(b, cum, 10)
+		b = append(b, '\n')
 	}
-	cum += counts[len(durationBuckets)]
-	sb.WriteString(`overlay_nri_create_container_duration_seconds_bucket{le="+Inf"} `)
-	sb.WriteString(strconv.FormatUint(cum, 10))
-	sb.WriteByte('\n')
-	sb.WriteString("overlay_nri_create_container_duration_seconds_sum ")
-	sb.WriteString(strconv.FormatFloat(sumSecs, 'g', -1, 64))
-	sb.WriteByte('\n')
-	sb.WriteString("overlay_nri_create_container_duration_seconds_count ")
-	sb.WriteString(strconv.FormatUint(cum, 10))
-	sb.WriteByte('\n')
-
-	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	if r == nil || r.Method != http.MethodHead {
-		_, _ = io.WriteString(w, sb.String())
-	}
+	cum += m.durBuckets[len(durationBuckets)].Load()
+	b = append(b, `overlay_nri_create_container_duration_seconds_bucket{le="+Inf"} `...)
+	b = strconv.AppendUint(b, cum, 10)
+	b = append(b, "\noverlay_nri_create_container_duration_seconds_sum "...)
+	b = strconv.AppendFloat(b, float64(m.durSumNanos.Load())/float64(time.Second), 'g', -1, 64)
+	b = append(b, "\noverlay_nri_create_container_duration_seconds_count "...)
+	b = strconv.AppendUint(b, cum, 10)
+	return append(b, '\n')
 }

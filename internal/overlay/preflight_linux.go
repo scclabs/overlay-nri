@@ -222,7 +222,7 @@ func checkUserxattrMountProbe() PreflightCheck {
 	}
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 
-	if err := unix.Mount("tmpfs", tmpDir, "tmpfs", 0, "size=4m"); err != nil {
+	if err := unix.Mount("tmpfs", tmpDir, "tmpfs", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, "size=64k,nr_inodes=64"); err != nil {
 		if errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) {
 			return PreflightCheck{
 				Name:   "userxattr",
@@ -286,7 +286,7 @@ func checkNRISocket(socketPath string) PreflightCheck {
 			Detail: fmt.Sprintf("invalid NRI socket path %q: %v", socketPath, err),
 		}
 	}
-	fi, err := os.Stat(socketPath)
+	fi, err := os.Lstat(socketPath)
 	if err != nil {
 		return PreflightCheck{
 			Name:   "nri_socket",
@@ -316,7 +316,7 @@ func checkHookBinary(hookPath string) PreflightCheck {
 			Detail: fmt.Sprintf("invalid hook path %q: %v", hookPath, err),
 		}
 	}
-	fi, err := os.Stat(hookPath)
+	fi, err := os.Lstat(hookPath)
 	if err == nil {
 		if !fi.Mode().IsRegular() {
 			return PreflightCheck{
