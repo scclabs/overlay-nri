@@ -55,7 +55,10 @@ spec:
             - --hook-path={{ .Values.hookInstallPath }}
             - --plugin-name={{ .Values.pluginName }}
             - --plugin-idx={{ .Values.pluginIdx }}
-            - --annotation-prefix={{ .Values.annotationPrefix }}
+            {{- /* Omitted when empty (e.g. `helm upgrade --reuse-values` from 0.2.x) so the binary default applies. */}}
+            {{- with .Values.annotationPrefix }}
+            - --annotation-prefix={{ . }}
+            {{- end }}
             - --hook-timeout={{ .Values.hookTimeout }}
             - --inject-status-env={{ .Values.injectStatusEnv }}
             - --log-level={{ .Values.logging.level }}
