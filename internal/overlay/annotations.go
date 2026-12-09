@@ -423,15 +423,40 @@ func validateRootDiskHostPath(p string) error {
 	}
 	clean := cleanAbsPath(p)
 	switch clean {
-	case "/", "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64",
-		"/proc", "/root", "/run", "/sbin", "/sys", "/usr",
+	case "/", "/bin", "/boot", "/dev", "/etc", "/etc/kubernetes", "/lib", "/lib64",
+		"/opt", "/proc", "/root", "/run", "/sbin", "/sys", "/usr",
 		"/var", "/var/run", "/var/lib", "/var/lib/kubelet":
 		return fmt.Errorf("refusing reserved host system path %q as rootdisk", clean)
 	}
 	if strings.HasPrefix(clean, "/proc/") ||
 		strings.HasPrefix(clean, "/sys/") ||
-		strings.HasPrefix(clean, "/dev/") {
-		return fmt.Errorf("refusing virtual filesystem path %q as rootdisk", clean)
+		strings.HasPrefix(clean, "/dev/") ||
+		strings.HasPrefix(clean, "/etc/kubernetes/") {
+		return fmt.Errorf("refusing virtual or protected host path %q as rootdisk", clean)
+	}
+	return nil
+}
+
+// ValidateKubeletPodVolumePath ensures src is strictly beneath
+// <kubeletDir>/pods/<podUID>/volumes/ when podUID is provided (or beneath
+// <kubeletDir>/pods/ when podUID is empty).
+func ValidateKubeletPodVolumePath(src, kubeletDir, podUID string) error {
+	if err := validateHostPath(kubeletDir); err != nil {
+		return fmt.Errorf("invalid kubelet dir %q: %w", kubeletDir, err)
+	}
+	cleanKubelet := cleanAbsPath(kubeletDir)
+	cleanSrc := cleanAbsPath(src)
+	var requiredPrefix string
+	if podUID != "" {
+		if HasControlChars(podUID) || strings.ContainsAny(podUID, "/\\") || podUID == "." || podUID == ".." {
+			return fmt.Errorf("invalid pod UID %q", podUID)
+		}
+		requiredPrefix = cleanKubelet + "/pods/" + podUID + "/volumes"
+	} else {
+		requiredPrefix = cleanKubelet + "/pods"
+	}
+	if !isPathWithin(cleanSrc, requiredPrefix) {
+		return fmt.Errorf("source %q must be beneath %q", cleanSrc, requiredPrefix)
 	}
 	return nil
 }

@@ -492,14 +492,25 @@ func writeAllFD(fd int, data []byte) error {
 	return nil
 }
 
-// readFileAt reads at most limit bytes from dirFD/name without following symlinks.
+// readFileAt reads at most limit bytes from dirFD/name without following
+// symlinks. It opens with O_NONBLOCK and verifies the target is a regular file
+// so a planted FIFO or device node can never block the hook.
 func readFileAt(dirFD int, name string, limit int64) ([]byte, error) {
 	fd, err := unix.Openat2(dirFD, name, &unix.OpenHow{
-		Flags:   unix.O_RDONLY | unix.O_CLOEXEC,
+		Flags:   unix.O_RDONLY | unix.O_NONBLOCK | unix.O_CLOEXEC,
 		Resolve: resolveBeneathNoSymlink,
 	})
 	if err != nil {
 		return nil, err
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		_ = unix.Close(fd)
+		return nil, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("%s is not a regular file", name)
 	}
 	f := os.NewFile(uintptr(fd), name)
 	defer func() { _ = f.Close() }()

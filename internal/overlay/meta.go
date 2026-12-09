@@ -42,6 +42,10 @@ const (
 	// host so runc can invoke it as an OCI CreateContainer hook.
 	DefaultHookPath = "/opt/overlay-nri/bin/overlay-nri"
 
+	// DefaultKubeletDir is the default host kubelet root directory used to
+	// constrain rootdisk and lower-mount volume paths to Pod volumes.
+	DefaultKubeletDir = "/var/lib/kubelet"
+
 	// DefaultHookTimeout is the OCI hook timeout injected by the plugin.
 	DefaultHookTimeout = 30 * time.Second
 
@@ -96,6 +100,7 @@ type HookOptions struct {
 	OnDigestMismatch string
 	ShmBytes         int64
 	Volatile         bool
+	AllowEmptyDir    bool
 	CleanupBudget    time.Duration
 }
 

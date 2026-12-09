@@ -45,18 +45,32 @@ const (
 // exclusive flock on .meta/, so symlinks planted in the volume can never
 // escape it and concurrent hooks on the same volume serialize.
 func PrepareRootDisk(rootDisk string, opts PrepareOptions) (BaseImageMeta, error) {
+	meta, targetFD, metaFD, err := prepareRootDiskLocked(rootDisk, opts)
+	if metaFD >= 0 {
+		_ = unix.Close(metaFD)
+	}
+	if targetFD >= 0 {
+		_ = unix.Close(targetFD)
+	}
+	return meta, err
+}
+
+// prepareRootDiskLocked performs PrepareRootDisk and returns open targetFD and
+// metaFD with the exclusive flock still held on metaFD. The caller must close
+// both descriptors (releasing the flock after mounting overlayfs).
+func prepareRootDiskLocked(rootDisk string, opts PrepareOptions) (BaseImageMeta, int, int, error) {
 	if err := validateRootDiskHostPath(rootDisk); err != nil {
-		return BaseImageMeta{}, fmt.Errorf("invalid rootdisk path %q: %w", rootDisk, err)
+		return BaseImageMeta{}, -1, -1, fmt.Errorf("invalid rootdisk path %q: %w", rootDisk, err)
 	}
 	if err := ValidateDigestMismatchPolicy(opts.OnDigestMismatch); err != nil {
-		return BaseImageMeta{}, err
+		return BaseImageMeta{}, -1, -1, err
 	}
 	if err := validateResetGeneration(opts.ResetGeneration); err != nil {
-		return BaseImageMeta{}, fmt.Errorf("invalid reset-generation: %w", err)
+		return BaseImageMeta{}, -1, -1, fmt.Errorf("invalid reset-generation: %w", err)
 	}
 	if opts.SubDir != "" {
 		if err := ValidateSubDir(opts.SubDir); err != nil {
-			return BaseImageMeta{}, fmt.Errorf("invalid subdir %q: %w", opts.SubDir, err)
+			return BaseImageMeta{}, -1, -1, fmt.Errorf("invalid subdir %q: %w", opts.SubDir, err)
 		}
 	}
 	var deadline time.Time
@@ -66,41 +80,50 @@ func PrepareRootDisk(rootDisk string, opts PrepareOptions) (BaseImageMeta, error
 
 	targetFD, err := openTargetDir(rootDisk, opts.SubDir, true)
 	if err != nil {
-		return BaseImageMeta{}, err
+		return BaseImageMeta{}, -1, -1, err
 	}
-	defer func() { _ = unix.Close(targetFD) }()
 
 	metaFD, err := ensureRealDirAt(targetFD, MetaDir, privateDirMode, true)
 	if err != nil {
-		return BaseImageMeta{}, fmt.Errorf("ensure %s: %w", MetaDir, err)
+		_ = unix.Close(targetFD)
+		return BaseImageMeta{}, -1, -1, fmt.Errorf("ensure %s: %w", MetaDir, err)
 	}
-	defer func() { _ = unix.Close(metaFD) }()
 	if err := flockEx(metaFD); err != nil {
-		return BaseImageMeta{}, fmt.Errorf("lock %s: %w", MetaDir, err)
+		_ = unix.Close(metaFD)
+		_ = unix.Close(targetFD)
+		return BaseImageMeta{}, -1, -1, fmt.Errorf("lock %s: %w", MetaDir, err)
 	}
 
 	sweepMetaTmpAt(metaFD)
 	existing, err := readBaseImageMetaAt(metaFD)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return BaseImageMeta{}, err
+		_ = unix.Close(metaFD)
+		_ = unix.Close(targetFD)
+		return BaseImageMeta{}, -1, -1, err
 	}
 	if existing != nil && existing.XattrNamespace != "" && existing.XattrNamespace != XattrNamespaceUser {
-		return BaseImageMeta{}, fmt.Errorf(
+		_ = unix.Close(metaFD)
+		_ = unix.Close(targetFD)
+		return BaseImageMeta{}, -1, -1, fmt.Errorf(
 			"%s/%s records unsupported xattrNamespace %q (only %q is supported); reset the volume",
 			MetaDir, BaseImageFile, existing.XattrNamespace, XattrNamespaceUser)
 	}
 
 	meta, err := prepareLocked(targetFD, metaFD, existing, opts)
 	if err != nil {
-		return BaseImageMeta{}, err
+		_ = unix.Close(metaFD)
+		_ = unix.Close(targetFD)
+		return BaseImageMeta{}, -1, -1, err
 	}
 	// Reclaim reset trash (including leftovers of earlier budget-limited
 	// cleanups) within the remaining budget; trash is outside upper/ and is
 	// never visible to the container, so leftovers are harmless.
 	if err := sweepResetTrashAt(targetFD, deadline); err != nil && !errors.Is(err, errCleanupBudget) {
-		return BaseImageMeta{}, fmt.Errorf("remove reset trash: %w", err)
+		_ = unix.Close(metaFD)
+		_ = unix.Close(targetFD)
+		return BaseImageMeta{}, -1, -1, fmt.Errorf("remove reset trash: %w", err)
 	}
-	return meta, nil
+	return meta, targetFD, metaFD, nil
 }
 
 // openTargetDir opens rootDisk/subDir as a real directory, optionally creating
@@ -157,13 +180,19 @@ func prepareLocked(targetFD, metaFD int, existing *BaseImageMeta, opts PrepareOp
 		return meta, writeBaseImageMetaAt(metaFD, meta)
 	}
 
-	// Non-empty upper/: enforce the base image digest pin.
+	// Non-empty upper/: enforce the base image digest pin (fail closed when
+	// pinned to a non-empty digest and the incoming container digest is empty).
 	if existing == nil {
 		return BaseImageMeta{}, fmt.Errorf(
 			"root disk has data in %s/ but no %s/%s; refusing to mount %s",
 			UpperDir, MetaDir, BaseImageFile, opts.ImageRef)
 	}
-	if opts.ImageDigest == "" || existing.ImageDigest == "" ||
+	if existing.ImageDigest != "" && opts.ImageDigest == "" {
+		return BaseImageMeta{}, fmt.Errorf(
+			"base image digest missing: root disk is pinned to %s (%s) but container image %s has no digest",
+			existing.ImageRef, existing.ImageDigest, opts.ImageRef)
+	}
+	if existing.ImageDigest == "" ||
 		normalizeDigest(existing.ImageDigest) == normalizeDigest(opts.ImageDigest) {
 		return *existing, nil
 	}

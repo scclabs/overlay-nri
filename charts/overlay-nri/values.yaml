@@ -35,6 +35,14 @@ policy:
   allowedRootdiskPrefixes: []
   allowedNamespaces: []
   excludedNamespaces: []
+  kubeletDir: /var/lib/kubelet
+  allowEmptyDir: false
+
+admissionPolicy:
+  enabled: false
+  exemptGroups:
+    - system:masters
+  exemptServiceAccounts: []
 
 metrics:
   enabled: false
