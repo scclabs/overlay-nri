@@ -1,96 +1,96 @@
-# Architecture & Lifecycle
+# 架构与生命周期
 
-`overlay-nri` is a stateless Kubernetes containerd / CRI-O NRI plugin that assembles persistent `userxattr` OverlayFS container root filesystems using an attached RWO block PVC (such as Ceph RBD or VAST Block) without granting the workload container `CAP_SYS_ADMIN`, `CAP_MKNOD`, or `SeccompProfile: Unconfined`.
+`overlay-nri` 是一个无状态的 Kubernetes containerd / CRI-O NRI 插件。它利用挂载到容器中的 RWO 块存储 PVC（如 Ceph RBD 或 VAST Block），组装持久化的 `userxattr` OverlayFS 容器根文件系统，而无需授予工作负载容器 `CAP_SYS_ADMIN`、`CAP_MKNOD` 或 `SeccompProfile: Unconfined`。
 
-## Two-Stage Execution Model
+## 两阶段执行模型
 
-1. **NRI `CreateContainer` Stub (`--socket-path=/var/run/nri/nri.sock`)**:
-   - Subscribes exclusively to `CreateContainer` events.
-   - Performs zero disk I/O (and preserves a zero-heap-allocation fast path for Pods that do not opt in) so it always completes well below containerd's 2s `plugin_request_timeout`.
-   - Recognizes annotations under `--annotation-prefix` (default `overlay.nri.scclabs.dev/`).
-   - Enforces optional cluster policies (compiled once at startup into hash sets and prefix lists) (`--allowed-namespaces`, `--excluded-namespaces`, `--allowed-rootdisk-prefixes`) against opted-in containers, validating both `mount.<c>` and all `lower-mounts.<c>` host source paths.
-   - Removes the raw `mount.<c>` rootdisk mount and any `lower-mounts.<c>` mounts from the container's visible mount table, adds fresh `tmpfs` mounts for `ephemeral-paths.<c>` (skipping paths already mounted in the container spec), injects `OVERLAY_NRI_ACTIVE=1` (when `--inject-status-env=true`), and injects an OCI `CreateContainer` hook (with a fixed minimal `PATH` environment and `--hook-timeout` rounded up to whole seconds; the hook's `--cleanup-budget` is capped at half of that timeout) pointing to the static host binary (`--hook-path=/opt/overlay-nri/bin/overlay-nri`).
-2. **OCI `CreateContainer` Hook (`--oci-hook`)**:
-   - Invoked by `runc` (or compatible OCI runtime) inside the container's mount namespace right before `pivot_root` and `RuntimeDefault` Seccomp setup.
-   - Parses bundle `config.json` for `root.path` and `linux.uidMappings` / `linux.gidMappings` (to detect `hostUsers: false` user namespaces).
-   - Validates/pins or atomically resets `.meta/base-image.json` under an exclusive `flock` (honoring `reset.<c>`, `reset-generation.<c>`, and `on-digest-mismatch.<c>`).
-   - Optionally resizes `/dev/shm` tmpfs (`--shm-bytes`) using `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`.
-   - Assembles the read-only `lowerdir` stack (optional `--lower-dir` layers plus pristine container base rootfs), mounts `userxattr` OverlayFS (with optional `volatile`), moves direct child mounts (GPU driver mounts, Pod volumes, `ephemeral-paths` tmpfs) into `merged` via `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)` and `MS_MOVE`, and stacks `merged` onto `rootfs`.
+1. **NRI `CreateContainer` 桩（`--socket-path=/var/run/nri/nri.sock`）**：
+   - 仅订阅 `CreateContainer` 事件。
+   - 执行零磁盘 I/O（并对未启用插件的 Pod 保持零堆内存分配的快速路径），确保耗时远低于 containerd 的 2 秒 `plugin_request_timeout`。
+   - 识别 `--annotation-prefix`（默认为 `overlay.nri.scclabs.dev/`）前缀下的注解。
+   - 对已启用的容器执行可选集群策略校验（启动时一次性编译为哈希集合和前缀列表：`--allowed-namespaces`、`--excluded-namespaces`、`--allowed-rootdisk-prefixes`），同时校验 `mount.<c>` 与所有 `lower-mounts.<c>` 的宿主机源路径。
+   - 从容器可见的挂载列表中移除原始的 `mount.<c>` rootdisk 挂载和所有 `lower-mounts.<c>` 挂载；为 `ephemeral-paths.<c>` 添加全新 `tmpfs` 挂载（跳过容器 spec 中已存在的挂载路径）；注入 `OVERLAY_NRI_ACTIVE=1`（当 `--inject-status-env=true` 时）；并注入指向宿主机静态二进制（`--hook-path=/opt/overlay-nri/bin/overlay-nri`）的 OCI `CreateContainer` hook（使用固定最小 `PATH` 环境变量，且 `--hook-timeout` 向上取整为整秒；hook 的 `--cleanup-budget` 上限为该超时时间的一半）。
+2. **OCI `CreateContainer` Hook（`--oci-hook`）**：
+   - 由 `runc`（或兼容的 OCI 运行时）在容器的 mount namespace 中、紧邻 `pivot_root` 和 `RuntimeDefault` Seccomp 配置之前调用。
+   - 解析 bundle 中的 `config.json`，读取 `root.path` 以及 `linux.uidMappings` / `linux.gidMappings`（用于检测 `hostUsers: false` 用户命名空间）。
+   - 在独占 `flock` 锁保护下校验/固定或原子重置 `.meta/base-image.json`（遵循 `reset.<c>`、`reset-generation.<c>` 和 `on-digest-mismatch.<c>`）。
+   - 按需使用 `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)` 调整 `/dev/shm` tmpfs 大小（`--shm-bytes`）。
+   - 组装只读 `lowerdir` 层栈（可选的 `--lower-dir` 叠加层 + 原始容器基础镜像 rootfs），挂载 `userxattr` OverlayFS（可选 `volatile`），通过 `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)` 和 `MS_MOVE` 将直接子挂载（GPU 驱动挂载、Pod 卷、`ephemeral-paths` tmpfs）迁移到 `merged`，最后将 `merged` 挂载到 `rootfs`。
 
-## Rootdisk On-Disk & Subdir Layout
+## Rootdisk 磁盘布局与 `subdir` 隔离
 
-When `overlay.nri.scclabs.dev/subdir.<c>` is unset, overlay state lives directly under `<rootdisk>/`. When `subdir.<c>` is set (e.g. `containers/workspace`), state is isolated under `<rootdisk>/<subdir>/`:
+当未设置 `overlay.nri.scclabs.dev/subdir.<c>` 时，overlay 状态直接保存在 `<rootdisk>/` 下；当设置了 `subdir.<c>`（例如 `containers/workspace`）时，状态隔离在 `<rootdisk>/<subdir>/` 下：
 
 ```text
 <rootdisk>/
 └── [<subdir>/]
-    ├── upper/                  # Persistent writable OverlayFS upperdir (0755, owned by the mapped root)
-    ├── work/                   # OverlayFS workdir (0700)
-    └── .meta/                  # Metadata and lock directory (0700)
-        └── base-image.json     # 0600: pinned imageRef, imageDigest, resetGeneration, createdAt, rebaseCount, xattrNamespace ("user")
+    ├── upper/                  # 持久化可写 OverlayFS upperdir（0755，归属映射后的 root）
+    ├── work/                   # OverlayFS workdir（0700）
+    └── .meta/                  # 元数据与锁目录（0700）
+        └── base-image.json     # 0600：记录固定的 imageRef、imageDigest、resetGeneration、createdAt、rebaseCount、xattrNamespace ("user")
 ```
 
-To prevent symlink escapes from inside an untrusted PVC rootdisk, every path segment in `subdir.<c>` is validated (clean relative path, max 256 chars, no `.`/`..`, control chars, `,`, `\`, or `:`) and traversed/created component-by-component with `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`.
+为防止来自不可信 PVC rootdisk 内部的符号链接逃逸，`subdir.<c>` 的每一段路径都会经过严格校验（规范相对路径，最长 256 字符，禁止 `.`/`..`、控制字符、`,`、`\` 和 `:`），并使用 `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` 逐级遍历和创建。
 
-## Multi-Layer `lowerdir` Assembly
+## 多层 `lowerdir` 组装
 
-When `overlay.nri.scclabs.dev/lower-mounts.<c>` is specified, the NRI plugin extracts each matching volume mount's host source path (read-only `ro` mounts are permitted), removes it from the container's visible mount list, and passes repeatable `--lower-dir=<host-path>` flags in order to the OCI hook.
+当指定了 `overlay.nri.scclabs.dev/lower-mounts.<c>` 时，NRI 插件会提取每个匹配卷挂载的宿主机源路径（允许只读 `ro` 挂载），将其从容器可见挂载列表中移除，并按顺序以可重复的 `--lower-dir=<host-path>` 参数传递给 OCI hook。
 
-Inside the hook's private `tmpfs` staging directory (`.overlay-nri-stage`):
+在 hook 的私有 `tmpfs` 暂存目录（`.overlay-nri-stage`）中：
 
-1. The pristine container image rootfs is bind-mounted non-recursively and remounted read-only at `<stage>/lower` (excluding `/proc`, `/dev`, `/sys`, `/etc/hosts`, and submounts).
-2. Each `--lower-dir` is validated, opened `O_PATH`, and checked to be distinct (by device/inode) from every other lower layer and from the rootdisk target **before** any reset can run, then bind-mounted and remounted read-only (`MS_BIND|MS_REMOUNT|MS_RDONLY`) at `<stage>/lower-extra-<i>`.
-3. OverlayFS is mounted with:
+1. 将原始容器镜像 rootfs 以非递归方式 bind mount 并重新挂载为只读至 `<stage>/lower`（不包含 `/proc`、`/dev`、`/sys`、`/etc/hosts` 及其他子挂载）。
+2. 在**执行任何重置之前**，逐个校验每个 `--lower-dir`，以 `O_PATH` 打开，并通过设备号/inode 检查确保它与所有其他下层目录以及 rootdisk 目标互不相同，随后 bind mount 并重新挂载为只读（`MS_BIND|MS_REMOUNT|MS_RDONLY`）至 `<stage>/lower-extra-<i>`。
+3. 按以下选项挂载 OverlayFS：
 
    ```text
    lowerdir=<extra0>:<extra1>:...:<base>,upperdir=<target>/upper,workdir=<target>/work,metacopy=off,index=off,redirect_dir=nofollow,userxattr[,volatile]
    ```
 
-   Paths are escaped for `\`, `,`, and `:`. Because OverlayFS searches `lowerdir` left-to-right, `extra0` takes precedence over `extra1`, which takes precedence over the base image `<base>`, while `upper/` captures all runtime writes without mutating any lower layer.
+   路径中的 `\`、`,` 和 `:` 会被转义。由于 OverlayFS 从左到右搜索 `lowerdir`，优先级为 `extra0` > `extra1` > ... > 基础镜像 `<base>`，而所有运行时写入均由 `upper/` 承接，不会修改任何只读下层。
 
-## `reset-generation`, Digest Mismatch & Crash-Safe Rename-First Reset
+## `reset-generation`、Digest 不匹配与崩溃安全的先重命名原子重置
 
-### Triggering Resets and Digest Policy
+### 触发重置与 Digest 策略
 
-Under exclusive `flock` on `.meta/`, `PrepareRootDisk` evaluates:
+在 `.meta/` 的独占 `flock` 锁保护下，`PrepareRootDisk` 按以下逻辑判定：
 
-1. **Explicit or declarative reset**: Resets if `reset.<c>: "true"`, OR if `reset-generation.<c>` is non-empty, `upper/` is non-empty, and `.meta/base-image.json` is absent or has a different `resetGeneration`. Once reset, `.meta/base-image.json` records the new `resetGeneration` so subsequent restarts with the same token are no-ops.
-2. **Digest mismatch (`on-digest-mismatch.<c>`)**: When `upper/` is non-empty and the resolved image digest differs from `base-image.json`:
-   - `"fail"` (default): Refuses container startup with a mismatch error.
-   - `"reset"`: Executes an atomic reset, increments `rebaseCount`, and pins the new digest and `resetGeneration`.
-   - `"allow"`: Preserves `upper/`, updates `base-image.json` with the new digest/ref and incremented `rebaseCount`, and logs a warning to `stderr`.
+1. **显式或声明式重置**：如果 `reset.<c>: "true"`，或者 `reset-generation.<c>` 非空、`upper/` 非空且 `.meta/base-image.json` 不存在或其中的 `resetGeneration` 与当前值不同，则执行重置。重置完成后，`.meta/base-image.json` 会记录新的 `resetGeneration`，后续使用相同令牌的重启均为幂等空操作。
+2. **Digest 不匹配（`on-digest-mismatch.<c>`）**：当 `upper/` 非空且解析出的镜像 digest 与 `base-image.json` 中记录的不一致时：
+   - `"fail"`（默认）：拒绝启动容器并返回不匹配错误。
+   - `"reset"`：执行原子重置，递增 `rebaseCount`，并固定新的 digest 和 `resetGeneration`。
+   - `"allow"`：保留 `upper/`，使用新的 digest/ref 更新 `base-image.json` 并递增 `rebaseCount`，同时向 `stderr` 输出警告日志。
 
-### Crash-Safe Rename-First Atomic Reset
+### 崩溃安全的先重命名原子重置
 
-Rather than deleting `upper/` and `work/` in-place (which would leave half-deleted state if a node crashes or loses power mid-reset), resets follow a rename-first sequence:
+为避免原地删除 `upper/` 和 `work/` 时因节点崩溃或断电留下半删除的损坏状态，重置采用先重命名（rename-first）流程：
 
-1. On lock acquisition, sweep any leftover `.base-image.json.*.tmp` files in `.meta/`.
-2. Atomically `renameat` existing `upper` and `work` directories to unique `.reset-trash-<pid>.<seq>.<dir>` names in the same target directory. This is `O(1)` regardless of how many files `upper/` holds.
-3. Create fresh `upper/` and `work/` directories (applying User Namespace UID/GID `fchown` when mapped).
-4. Atomically write the new `.meta/base-image.json` (via exclusive temp file + `fsync` + `renameat` + directory `fsync`).
-5. Delete `.reset-trash-*` (including trash left by earlier interrupted or budget-limited resets) with an iterative `getdents64` engine that resolves every component with `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`, keeps at most 32 directory descriptors open at any depth, and stops when `--cleanup-budget` (default `5s`, at most half the hook timeout) is spent. Remaining trash is reported by `--inspect` as `resetTrash` and swept on the next container start, so a huge `upper/` never blocks startup past the hook timeout.
+1. 获取锁后，清理 `.meta/` 中残留的 `.base-image.json.*.tmp` 临时文件。
+2. 使用 `renameat` 将现有的 `upper` 和 `work` 目录原子重命名为同一目标目录下的唯一名称 `.reset-trash-<pid>.<seq>.<dir>`。无论 `upper/` 中有多少文件，该操作均为 `O(1)`。
+3. 创建全新的 `upper/` 和 `work/` 目录（若存在用户命名空间映射，则执行 UID/GID `fchown`）。
+4. 原子写入新的 `.meta/base-image.json`（独占创建临时文件 + `fsync` + `renameat` + 目录 `fsync`）。
+5. 清理 `.reset-trash-*`（包括此前因中断或预算耗尽遗留的垃圾目录）：采用迭代式 `getdents64` 遍历引擎，所有路径分量均通过 `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` 解析，任意深度下最多保持 32 个打开的目录描述符，并在达到 `--cleanup-budget`（默认 `5s`，上限为 hook 超时时间的一半）时停止。剩余未清理的垃圾目录会由 `--inspect` 报告为 `resetTrash`，并在后续容器启动时继续清理，因此即使 `upper/` 极其庞大，也不会导致容器启动超过 hook 超时时间。
 
-## User Namespaces (`hostUsers: false`, Linux `>= 6.3`)
+## 用户命名空间（`hostUsers: false`，Linux `>= 6.3`）
 
-For Pods configured with `hostUsers: false`, the OCI hook parses `linux.uidMappings` and `linux.gidMappings` from the bundle `config.json`. When container UID/GID `0` maps to a non-zero host UID/GID, the hook passes those mapped host IDs to `PrepareRootDisk`, which `fchown`s the created/reset `upper/` directory accordingly so unprivileged root inside the user namespace owns the OverlayFS upper layer.
+对于配置了 `hostUsers: false` 的 Pod，OCI hook 会从 bundle `config.json` 中解析 `linux.uidMappings` 和 `linux.gidMappings`。当容器 UID/GID `0` 映射到非零宿主机 UID/GID 时，hook 会将映射后的宿主机 ID 传递给 `PrepareRootDisk`，由其对新建或重置后的 `upper/` 目录执行 `fchown`，确保用户命名空间内的非特权 root 拥有 OverlayFS 的上层目录。
 
-Kernel requirements:
-- `userxattr` OverlayFS requires **Linux `>= 5.11`**.
-- `userxattr` OverlayFS inside a user namespace (`hostUsers: false`) requires **Linux `>= 6.3`**.
-- The underlying PVC filesystem must support `d_type` (`ftype=1`) and `user.*` extended attributes. Rootdisks whose metadata records `xattrNamespace: "trusted"` (pre-`userxattr` layouts) are refused; wipe or recreate such volumes.
+内核要求：
+- `userxattr` OverlayFS 需要 **Linux `>= 5.11`**。
+- 在用户命名空间（`hostUsers: false`）中使用 `userxattr` OverlayFS 需要 **Linux `>= 6.3`**。
+- 底层 PVC 文件系统必须支持 `d_type`（`ftype=1`）和 `user.*` 扩展属性。元数据中记录 `xattrNamespace: "trusted"`（`userxattr` 之前的旧布局）的 rootdisk 会被拒绝，请清空或重建此类卷。
 
-## Base Image Resolution & CRI-O Compatibility
+## 基础镜像解析与 CRI-O 兼容性
 
-Base image reference and digest are resolved in priority order:
+基础镜像名称与 digest 按以下优先级顺序解析：
 
-1. Pod annotations `overlay.nri.scclabs.dev/base-image.<c>` and `overlay.nri.scclabs.dev/base-digest.<c>` (recommended on containerd `< 2.1` where NRI `Container.Image` is absent).
-2. NRI `Container.Image` fields (`Name` / `Digest`).
-3. CRI container annotations, checked in order:
-   - `io.kubernetes.cri.image-name` (containerd)
-   - `io.kubernetes.cri-o.ImageName` (CRI-O)
-   - `io.kubernetes.cri-o.ImageRef` (CRI-O)
-4. If the resolved `imageRef` contains an embedded `@<algo>:<hex>` digest (or a CRI-O `ImageRef` is a bare `sha256:`/`sha512:` digest) and `imageDigest` is still empty, the digest is extracted automatically. Every resolved digest is validated; a malformed one rejects the container instead of being ignored.
+1. Pod 注解 `overlay.nri.scclabs.dev/base-image.<c>` 和 `overlay.nri.scclabs.dev/base-digest.<c>`（建议在 NRI `Container.Image` 缺失的 containerd `< 2.1` 环境中使用）。
+2. NRI `Container.Image` 字段（`Name` / `Digest`）。
+3. CRI 容器注解，按顺序检查：
+   - `io.kubernetes.cri.image-name`（containerd）
+   - `io.kubernetes.cri-o.ImageName`（CRI-O）
+   - `io.kubernetes.cri-o.ImageRef`（CRI-O）
+4. 如果解析出的 `imageRef` 包含内嵌的 `@<algo>:<hex>` digest（或 CRI-O `ImageRef` 为裸 `sha256:`/`sha512:` digest）且 `imageDigest` 仍为空，则自动提取该 digest。所有解析出的 digest 均会经过格式校验；格式非法的 digest 会直接拒绝容器启动，而非静默忽略。
 
-## Submount Migration
+## 子挂载迁移
 
-The hook reads `/proc/self/mountinfo` once and selects only the *visible* direct child mounts of `rootfs`: a mount shadowed by a later mount on the same or a parent path (for example `/var/cache` underneath a later `/var` mount) is skipped, and nested mounts follow their parent when it moves. Each selected mount is moved into `merged` with `MS_MOVE` via `/proc/self/fd`, and the private staging `tmpfs` is capped at `size=64k,nr_inodes=64`.
+hook 仅读取一次 `/proc/self/mountinfo`，并仅选择 `rootfs` 下*可见的*直接子挂载：被同一路径或父路径上的后续挂载遮蔽的挂载（例如后续挂载 `/var` 之下的 `/var/cache`）会被跳过，而嵌套挂载会随其父挂载一起迁移。每个选中的挂载通过 `/proc/self/fd` 使用 `MS_MOVE` 移入 `merged`，私有暂存 `tmpfs` 的大小上限为 `size=64k,nr_inodes=64`。

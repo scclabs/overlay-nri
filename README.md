@@ -1,32 +1,30 @@
 # overlay-nri
 
-`overlay-nri` (`v0.3.0`) is a stateless containerd / CRI-O NRI plugin for unprivileged persistent OverlayFS container root filesystems. By default, it runs with zero network ports and zero Kubernetes API RBAC.
+`overlay-nri` 是一个无状态的 containerd / CRI-O NRI 插件，用于在非特权模式下为容器提供持久化的 OverlayFS 根文件系统。默认零网络端口、零 Kubernetes API RBAC。
 
-Any Pod that attaches an RWO block PVC (e.g. Ceph RBD or VAST Block) can opt in via Pod annotations and receive full-rootfs persistence without granting the container `CAP_SYS_ADMIN`, `CAP_MKNOD`, or `SeccompProfile: Unconfined`.
+任何挂载了 RWO 块存储 PVC（如 Ceph RBD 或 VAST Block）的 Pod，只需通过 Pod 注解即可启用全根文件系统持久化，无需为容器授予 `CAP_SYS_ADMIN`、`CAP_MKNOD` 或 `SeccompProfile: Unconfined`。
 
-## Core Capabilities
+## 核心特性
 
-- **Unprivileged persistence**: Assembles a `userxattr` OverlayFS root filesystem in an OCI `CreateContainer` hook before `pivot_root` and `RuntimeDefault` Seccomp setup. Supports Kubernetes User Namespaces (`hostUsers: false` on Linux `>= 6.3`) and both `containerd` and `CRI-O`.
-- **Zero-port, zero-RBAC DaemonSet by default**: Connects only to `/var/run/nri/nri.sock` with `automountServiceAccountToken: false`, `enableServiceLinks: false`, `readOnlyRootFilesystem: true`, `seccompProfile: RuntimeDefault`, and `DAC_OVERRIDE` only. Optional Prometheus `/metrics` (served by a minimal, bounded built-in responder; the binary does not link `net/http`), ClusterIP `Service`, and `ServiceMonitor` are disabled by default.
-- **Fast NRI hook injection & fail-open guard**: Performs zero disk I/O in NRI `CreateContainer` to stay well under containerd's 2s `plugin_request_timeout`, and injects `OVERLAY_NRI_ACTIVE=1` (configurable) so workloads can detect whether overlay injection ran.
-- **Lifecycle, layout & performance controls**: Supports declarative `reset-generation.<c>`, `reset.<c>`, `on-digest-mismatch.<c>`, `subdir.<c>` sharing on a single PVC, read-only `lower-mounts.<c>` stacking, `ephemeral-paths.<c>` tmpfs overlays, `/dev/shm` sizing (`shm-size.<c>` or `shm-size-percent.<c>`), `volatile.<c>` mount option, and base image/digest pinning (`base-image.<c>`, `base-digest.<c>`).
-- **Configurable annotation prefix**: `--annotation-prefix` (Helm `annotationPrefix`, default `overlay.nri.scclabs.dev/`) lets platforms namespace the opt-in annotations.
-- **Policy guardrails & diagnostics**: Supports rootdisk prefix allowlists (`--allowed-rootdisk-prefixes`) and namespace allow/exclude policies, plus `--preflight` and `--inspect` CLI diagnostics.
-- **Hardened mount handling**: Uses `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` for rootdisk metadata, subdirs, and `/dev/shm`, `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)` to preserve submounts, and crash-safe rename-first `O(1)` resets under `flock` whose trash deletion is bounded by `--cleanup-budget` and resumed on later starts.
+- **非特权持久化**：在 OCI `CreateContainer` hook 中组装 `userxattr` OverlayFS 根文件系统，支持 `containerd`、`CRI-O` 及 Kubernetes User Namespaces（`hostUsers: false`）。
+- **默认零端口、零 RBAC**：仅连接本地 NRI Unix Socket，以最小权限运行；Prometheus `/metrics`、`Service` 和 `ServiceMonitor` 默认关闭。
+- **低延迟与安全护栏**：NRI 阶段零磁盘 I/O，支持 `OVERLAY_NRI_ACTIVE=1` Fail-Open 防护、命名空间/路径前缀策略校验，以及 `--preflight` / `--inspect` 诊断命令。
+- **灵活的生命周期与挂载控制**：支持声明式重置、多容器共享 PVC（`subdir`）、只读多层叠加（`lower-mounts`）、临时目录（`ephemeral-paths`）、`/dev/shm` 大小控制与可配置注解前缀。
 
-## Quick Start
+详细设计与实现见下方文档。
 
-### 1. Install the DaemonSet
+## 快速开始
+
+### 1. 安装 DaemonSet
 
 ```bash
 helm upgrade --install overlay-nri oci://ghcr.io/scclabs/charts/overlay-nri \
-  --version 0.3.0 \
   --namespace kube-system
 ```
 
-### 2. Enable on a Pod Container
+### 2. 在 Pod 容器中启用
 
-Mount an RWO PVC inside the container (e.g. `/mnt/.overlay-rootdisk`) and add Pod annotations for container `<c>` (full annotation table in [docs/usage.md](docs/usage.md)):
+在容器中挂载 RWO PVC（例如 `/mnt/.overlay-rootdisk`），并为目标容器 `<c>` 添加 Pod 注解（完整注解说明见 [docs/usage.md](docs/usage.md)）：
 
 ```yaml
 metadata:
@@ -36,15 +34,15 @@ metadata:
     overlay.nri.scclabs.dev/ephemeral-paths.workspace: "/tmp,/var/cache"
 ```
 
-## Documentation
+## 文档
 
-| Document | Contents |
+| 文档 | 内容 |
 |---|---|
-| [docs/architecture.md](docs/architecture.md) | Two-stage NRI + OCI hook lifecycle, multi-layer `lowerdir`, `subdir` layout, crash-safe reset, User Namespaces, CRI-O compatibility |
-| [docs/deployment.md](docs/deployment.md) | Prerequisites, Helm installation, `values.yaml` reference, daemon CLI flags, health probes, `--preflight`/`--inspect`, and security model |
-| [docs/usage.md](docs/usage.md) | Complete Pod annotation reference, mutual-exclusion rules, `volatile` caveats, `OVERLAY_NRI_ACTIVE=1` fail-open protection, and examples |
-| [docs/development.md](docs/development.md) | Local `make` targets, CI checks, and release workflow |
+| [docs/architecture.md](docs/architecture.md) | 两阶段 NRI + OCI hook 生命周期、多层 `lowerdir`、`subdir` 布局、崩溃安全重置、用户命名空间与 CRI-O 兼容性 |
+| [docs/deployment.md](docs/deployment.md) | 前置条件、Helm 安装、`values.yaml` 参数参考、守护进程 CLI 参数、健康探针、`--preflight`/`--inspect` 诊断与安全模型 |
+| [docs/usage.md](docs/usage.md) | 完整 Pod 注解参考、互斥规则、`volatile` 注意事项、`OVERLAY_NRI_ACTIVE=1` Fail-Open 防护与配置示例 |
+| [docs/development.md](docs/development.md) | 本地 `make` 命令、CI 检查与发布流程 |
 
-## License
+## 许可证
 
 Apache License 2.0

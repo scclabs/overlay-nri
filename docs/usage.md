@@ -1,44 +1,44 @@
-# Usage & Pod Annotations
+# 使用说明与 Pod 注解
 
-## Pod Annotations
+## Pod 注解
 
-All annotations live under `overlay.nri.scclabs.dev/` (configurable with `--annotation-prefix` / Helm `annotationPrefix`). Replace `<c>` with the target container name in the Pod spec:
+所有注解默认位于 `overlay.nri.scclabs.dev/` 前缀下（可通过 `--annotation-prefix` 或 Helm 的 `annotationPrefix` 自定义）。将 `<c>` 替换为 Pod spec 中的目标容器名称：
 
-| Annotation | Required | Example | Behavior |
+| 注解 | 必填 | 示例 | 行为说明 |
 |---|---|---|---|
-| `overlay.nri.scclabs.dev/mount.<c>` | Yes | `/mnt/.overlay-rootdisk` | Extracts the writable PVC host path, removes it from container mounts, and injects the OCI `CreateContainer` hook to assemble a `userxattr` OverlayFS root |
-| `overlay.nri.scclabs.dev/reset.<c>` | No | `"true"` | Atomically clears `upper/` and `work/` before mounting and pins the new base image/digest (increments `rebaseCount`) |
-| `overlay.nri.scclabs.dev/reset-generation.<c>` | No | `"gen-2"` | Declarative reset token (max 128 chars, no whitespace/control chars). Resets `upper/` and `work/` once when non-empty `upper/` has a different stored `resetGeneration`; subsequent restarts with the same token are idempotent |
-| `overlay.nri.scclabs.dev/on-digest-mismatch.<c>` | No | `"fail"` | Policy when non-empty `upper/` was created from a different base image digest: `"fail"` (default, refuse start), `"reset"` (atomic reset & re-pin), or `"allow"` (keep `upper/`, update `base-image.json`, log warning) |
-| `overlay.nri.scclabs.dev/shm-size-percent.<c>` | No | `"50"` | Remounts `/dev/shm` tmpfs to `1-100%` of the container's cgroup memory limit (rounded down to 4096-byte page boundary). Skipped with a warning if no memory limit is set. **Mutually exclusive** with `shm-size.<c>` |
-| `overlay.nri.scclabs.dev/shm-size.<c>` | No | `"1Gi"` | Remounts `/dev/shm` tmpfs to an explicit Kubernetes byte quantity (`Ki`/`Mi`/`Gi`/`Ti`/`Pi`, `K`/`k`/`M`/`G`/`T`/`P`, or plain bytes; min `4096`, rounded down to 4096-byte page boundary). **Mutually exclusive** with `shm-size-percent.<c>` |
-| `overlay.nri.scclabs.dev/ephemeral-paths.<c>` | No | `"/tmp,/var/cache"` | Comma-separated container paths (max 32, clean abs paths, non-reserved, `!= mount.<c>`) to mount fresh `tmpfs` (`rw,nosuid,nodev,relatime`) over so scratch writes do not persist into `upper/` |
-| `overlay.nri.scclabs.dev/lower-mounts.<c>` | No | `"/opt/toolchain,/opt/models"` | Comma-separated container mount paths (max 16, clean abs paths, non-reserved, `!= mount.<c>`, distinct from each other, not overlapping `ephemeral-paths.<c>`) removed from the mount table and stacked as read-only OverlayFS lower layers (`lower0:lower1:...:base`); `ro` volume mounts are allowed |
-| `overlay.nri.scclabs.dev/subdir.<c>` | No | `"containers/workspace"` | Relative path (max 256 chars, no leading `/`, `.` or `..` segments, control chars, `,`, `\`, or `:`) isolating `upper/`, `work/`, and `.meta/` under `<rootdisk>/<subdir>/` so multiple containers can share one PVC |
-| `overlay.nri.scclabs.dev/volatile.<c>` | No | `"true"` | Enables the Linux OverlayFS `volatile` mount option to skip `syncfs` sync barriers for higher write throughput (see [unclean shutdown caveat](#volatile-unclean-shutdown-caveat)) |
-| `overlay.nri.scclabs.dev/base-image.<c>` | No | `"ubuntu:24.04"` | Optional base image name override (recommended on containerd `< 2.1` where NRI `Container.Image` is absent) |
-| `overlay.nri.scclabs.dev/base-digest.<c>` | No | `"sha256:..."` | Optional immutable base digest pin in `<algo>:<hex>` format (takes precedence over NRI `Container.Image.Digest`) |
+| `overlay.nri.scclabs.dev/mount.<c>` | 是 | `/mnt/.overlay-rootdisk` | 提取可写 PVC 的宿主机路径，将其从容器可见挂载列表中移除，并注入 OCI `CreateContainer` hook 以组装 `userxattr` OverlayFS 根文件系统 |
+| `overlay.nri.scclabs.dev/reset.<c>` | 否 | `"true"` | 挂载前原子清空 `upper/` 和 `work/`，并固定新的基础镜像/digest（递增 `rebaseCount`） |
+| `overlay.nri.scclabs.dev/reset-generation.<c>` | 否 | `"gen-2"` | 声明式重置令牌（最长 128 字符，不含空白或控制字符）。当 `upper/` 非空且已保存的 `resetGeneration` 不同时执行一次重置；后续使用相同令牌重启为幂等操作 |
+| `overlay.nri.scclabs.dev/on-digest-mismatch.<c>` | 否 | `"fail"` | 当非空 `upper/` 来自不同的基础镜像 digest 时的处理策略：`"fail"`（默认，拒绝启动）、`"reset"`（原子重置并重新固定）或 `"allow"`（保留 `upper/`，更新 `base-image.json` 并输出警告日志） |
+| `overlay.nri.scclabs.dev/shm-size-percent.<c>` | 否 | `"50"` | 将 `/dev/shm` tmpfs 重新挂载为容器 cgroup 内存上限的 `1-100%`（向下对齐到 4096 字节页边界）。若未设置内存上限则记录警告并跳过。与 `shm-size.<c>` **互斥** |
+| `overlay.nri.scclabs.dev/shm-size.<c>` | 否 | `"1Gi"` | 将 `/dev/shm` tmpfs 重新挂载为显式 Kubernetes 字节大小（支持 `Ki`/`Mi`/`Gi`/`Ti`/`Pi`、`K`/`k`/`M`/`G`/`T`/`P` 或纯字节数；最小 `4096`，向下对齐到 4096 字节页边界）。与 `shm-size-percent.<c>` **互斥** |
+| `overlay.nri.scclabs.dev/ephemeral-paths.<c>` | 否 | `"/tmp,/var/cache"` | 逗号分隔的容器路径列表（最多 32 个，规范绝对路径、非保留路径且 `!= mount.<c>`），挂载全新 `tmpfs`（`rw,nosuid,nodev,relatime`）以避免临时写入落盘到 `upper/` |
+| `overlay.nri.scclabs.dev/lower-mounts.<c>` | 否 | `"/opt/toolchain,/opt/models"` | 逗号分隔的容器挂载路径列表（最多 16 个，规范绝对路径、非保留路径、`!= mount.<c>`、彼此互异且不与 `ephemeral-paths.<c>` 重叠），从挂载表移除并作为只读 OverlayFS 下层叠加（`lower0:lower1:...:base`）；允许使用 `ro` 卷挂载 |
+| `overlay.nri.scclabs.dev/subdir.<c>` | 否 | `"containers/workspace"` | 相对路径（最长 256 字符，禁止前导 `/`、`.` 或 `..` 分段、控制字符、`,`、`\` 和 `:`），将 `upper/`、`work/` 和 `.meta/` 隔离在 `<rootdisk>/<subdir>/` 下，支持多容器共享同一个 PVC |
+| `overlay.nri.scclabs.dev/volatile.<c>` | 否 | `"true"` | 启用 Linux OverlayFS `volatile` 挂载选项，跳过 `syncfs` 同步屏障以提升写入吞吐（详见[异常关机注意事项](#volatilec-异常关机注意事项)） |
+| `overlay.nri.scclabs.dev/base-image.<c>` | 否 | `"ubuntu:24.04"` | 可选的基础镜像名称覆盖（建议在 NRI `Container.Image` 缺失的 containerd `< 2.1` 环境中使用） |
+| `overlay.nri.scclabs.dev/base-digest.<c>` | 否 | `"sha256:..."` | 可选的不可变基础镜像 digest 固定值，格式为 `<algo>:<hex>`（优先级高于 NRI `Container.Image.Digest`） |
 
-## Important Rules & Caveats
+## 重要规则与注意事项
 
-### `/dev/shm` Sizing Mutual Exclusion (`shm-size.<c>` vs `shm-size-percent.<c>`)
+### `/dev/shm` 大小配置互斥规则（`shm-size.<c>` 与 `shm-size-percent.<c>`）
 
-`overlay.nri.scclabs.dev/shm-size.<c>` and `overlay.nri.scclabs.dev/shm-size-percent.<c>` are **mutually exclusive**. If both annotations are set to non-empty values on the same container, NRI `CreateContainer` rejects container creation.
+`overlay.nri.scclabs.dev/shm-size.<c>` 与 `overlay.nri.scclabs.dev/shm-size-percent.<c>` **互斥**。若同一容器同时将两者设为非空值，NRI `CreateContainer` 会拒绝创建容器。
 
-- Use `shm-size.<c>` when you want a fixed `/dev/shm` size (for example `"512Mi"` or `"2Gi"`) regardless of cgroup memory limits, or when the container has no memory limit.
-- Use `shm-size-percent.<c>` when `/dev/shm` should scale as `1-100%` of `resources.limits.memory`. If `resources.limits.memory` is omitted, `overlay-nri` logs a warning and leaves kubelet's default `/dev/shm` size untouched.
+- 当需要固定的 `/dev/shm` 大小（例如 `"512Mi"` 或 `"2Gi"`），不随 cgroup 内存上限变化，或容器未设置内存上限时，使用 `shm-size.<c>`。
+- 当希望 `/dev/shm` 按 `resources.limits.memory` 的 `1-100%` 动态缩放时，使用 `shm-size-percent.<c>`。如果未配置 `resources.limits.memory`，`overlay-nri` 会输出警告日志并保持 kubelet 默认的 `/dev/shm` 大小不变。
 
-### `volatile.<c>` Unclean Shutdown Caveat
+### `volatile.<c>` 异常关机注意事项
 
-Setting `overlay.nri.scclabs.dev/volatile.<c>: "true"` passes the `volatile` mount option to Linux OverlayFS, disabling sync barriers (`syncfs`) on the upper filesystem for faster metadata and write performance.
+设置 `overlay.nri.scclabs.dev/volatile.<c>: "true"` 会向 Linux OverlayFS 传入 `volatile` 挂载选项，关闭上层文件系统的同步屏障（`syncfs`）以换取更高的元数据与写入性能。
 
-> **Warning**: Because sync barriers are disabled, an unclean node shutdown, power loss, or kernel panic while the container is running can leave `upper/` and `work/` in an inconsistent state that the kernel refuses to mount again without resetting. Recover by setting `overlay.nri.scclabs.dev/reset.<c>: "true"` or bumping `overlay.nri.scclabs.dev/reset-generation.<c>`. Only enable `volatile` when losing or resetting rootfs state on a node crash is acceptable.
+> **警告**：由于关闭了同步屏障，若容器运行期间发生节点异常关机、断电或内核崩溃，`upper/` 和 `work/` 可能处于不一致状态，内核会拒绝在未重置的情况下重新挂载。可通过设置 `overlay.nri.scclabs.dev/reset.<c>: "true"` 或递增 `overlay.nri.scclabs.dev/reset-generation.<c>` 进行恢复。请仅在能够接受节点崩溃后丢失或重置 rootfs 状态时启用 `volatile`。
 
-### Fail-Open Protection (`OVERLAY_NRI_ACTIVE=1`)
+### Fail-Open 防护（`OVERLAY_NRI_ACTIVE=1`）
 
-By default (`--inject-status-env=true` / Helm `injectStatusEnv: true`), `overlay-nri` injects `OVERLAY_NRI_ACTIVE=1` into every container it handles.
+默认情况下（`--inject-status-env=true` / Helm `injectStatusEnv: true`），`overlay-nri` 会向每个由其处理的容器注入环境变量 `OVERLAY_NRI_ACTIVE=1`。
 
-If containerd is configured to fail open on NRI plugin failures, or if the `overlay-nri` DaemonSet is absent when a Pod starts, the container will boot with the raw PVC mounted at `mount.<c>` instead of a persistent `/` OverlayFS. Entrypoint scripts can guard against silent ephemeral fallback:
+如果 containerd 配置为在 NRI 插件失败时 fail-open，或 Pod 启动时节点上缺少 `overlay-nri` DaemonSet，容器将会以原始 PVC 挂载在 `mount.<c>` 的方式启动，而非持久化的 `/` OverlayFS。容器入口脚本可以检查该环境变量，防止静默回退到非持久化根文件系统：
 
 ```sh
 if [ "${OVERLAY_NRI_ACTIVE:-}" != "1" ]; then
@@ -47,9 +47,9 @@ if [ "${OVERLAY_NRI_ACTIVE:-}" != "1" ]; then
 fi
 ```
 
-## Examples
+## 示例
 
-### Persistent Workspace with Declarative Reset & Ephemeral Scratch Paths
+### 持久化工作区（声明式重置与临时目录）
 
 ```yaml
 apiVersion: v1
@@ -79,9 +79,9 @@ spec:
         claimName: overlay-rootdisk-pvc
 ```
 
-### Shared PVC (`subdir.<c>`) and Read-Only Tool Layer (`lower-mounts.<c>`)
+### 共享 PVC（`subdir.<c>`）与只读工具层（`lower-mounts.<c>`）
 
-Two containers sharing one RWO PVC under isolated subdirectories, with the `worker` container stacking a read-only toolchain PVC into its rootfs (`lowerdir`):
+两个容器在各自隔离的子目录下共享同一个 RWO PVC，同时 `worker` 容器将一个只读工具链 PVC 叠加到根文件系统的 `lowerdir` 中：
 
 ```yaml
 apiVersion: v1
@@ -122,7 +122,7 @@ spec:
         readOnly: true
 ```
 
-### Unprivileged User Namespace Pod (`hostUsers: false`, Linux `>= 6.3`)
+### 非特权用户命名空间 Pod（`hostUsers: false`，Linux `>= 6.3`）
 
 ```yaml
 apiVersion: v1
