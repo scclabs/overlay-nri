@@ -72,6 +72,12 @@ spec:
             {{- with .Values.policy.excludedNamespaces }}
             - --excluded-namespaces={{ join "," . }}
             {{- end }}
+            {{- with .Values.policy.kubeletDir }}
+            - --kubelet-dir={{ . }}
+            {{- end }}
+            {{- if .Values.policy.allowEmptyDir }}
+            - --allow-emptydir
+            {{- end }}
             {{- if .Values.metrics.enabled }}
             - --metrics-addr={{ .Values.metrics.bindAddress }}:{{ .Values.metrics.port }}
             {{- end }}

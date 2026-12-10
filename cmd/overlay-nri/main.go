@@ -105,6 +105,8 @@ type options struct {
 	allowedRootdiskPrefixes string
 	allowedNamespaces       string
 	excludedNamespaces      string
+	kubeletDir              string
+	allowEmptyDir           bool
 	metricsAddr             string
 	policy                  overlay.Policy
 
@@ -133,6 +135,7 @@ func (o *options) hookOptions() overlay.HookOptions {
 		OnDigestMismatch: o.onDigestMismatch,
 		ShmBytes:         o.shmBytes,
 		Volatile:         o.volatile,
+		AllowEmptyDir:    o.allowEmptyDir,
 		CleanupBudget:    o.cleanupBudget,
 	}
 }
@@ -169,6 +172,8 @@ func parseFlags(args []string, stderr io.Writer) (*options, error) {
 	fs.StringVar(&o.allowedRootdiskPrefixes, "allowed-rootdisk-prefixes", "", "Comma-separated host path prefixes allowed for rootdisk and lower-mounts sources.")
 	fs.StringVar(&o.allowedNamespaces, "allowed-namespaces", "", "Comma-separated allowlist of Pod namespaces permitted to opt in.")
 	fs.StringVar(&o.excludedNamespaces, "excluded-namespaces", "", "Comma-separated denylist of Pod namespaces blocked from opting in.")
+	fs.StringVar(&o.kubeletDir, "kubelet-dir", overlay.DefaultKubeletDir, "Host kubelet root directory used to constrain volume sources to <kubelet-dir>/pods/<podUID>/volumes/ when --allowed-rootdisk-prefixes is unset.")
+	fs.BoolVar(&o.allowEmptyDir, "allow-emptydir", false, "Allow rootdisks backed by the host root filesystem (e.g. emptyDir on /); intended for testing only.")
 	fs.StringVar(&o.metricsAddr, "metrics-addr", "", "Optional listen address for /metrics, /healthz, and /readyz (disabled when empty).")
 
 	fs.StringVar(&o.rootDisk, "rootdisk", "", "Host path of the persistent rootdisk volume (--oci-hook / --inspect).")
@@ -392,6 +397,13 @@ func validateDaemonArgs(o *options) error {
 			return fmt.Errorf("invalid --excluded-namespaces entry: %w", err)
 		}
 	}
+	if o.kubeletDir != "" {
+		if err := validateDaemonPath(o.kubeletDir); err != nil {
+			return fmt.Errorf("invalid --kubelet-dir %q: %w", o.kubeletDir, err)
+		}
+	}
+	o.policy.KubeletDir = o.kubeletDir
+	o.policy.AllowEmptyDir = o.allowEmptyDir
 	if o.metricsAddr != "" {
 		if err := validateMetricsAddr(o.metricsAddr); err != nil {
 			return fmt.Errorf("invalid --metrics-addr %q: %w", o.metricsAddr, err)

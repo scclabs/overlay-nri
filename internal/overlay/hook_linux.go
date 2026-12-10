@@ -38,7 +38,7 @@ import (
 const (
 	shmKeptFlags = unix.MS_RDONLY | unix.MS_NOSUID | unix.MS_NODEV | unix.MS_NOEXEC |
 		unix.MS_SYNCHRONOUS | unix.MS_MANDLOCK | unix.MS_NOATIME | unix.MS_NODIRATIME | unix.MS_RELATIME
-	resolveInRootSafe = unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_MAGICLINKS
+	resolveInRootSafe = unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_XDEV
 	maxBundleConfig   = 16 << 20
 	// The stage tmpfs only holds empty mountpoint directories.
 	stageTmpfsOpts = "size=64k,nr_inodes=64,mode=0700"
@@ -237,7 +237,11 @@ func assembleRootfs(bundle, rootfs string, opts HookOptions, ownerUID, ownerGID 
 		}
 	}
 
-	if _, err := PrepareRootDisk(opts.RootDisk, PrepareOptions{
+	if err := validateRootDiskDevice(opts.RootDisk, opts.AllowEmptyDir); err != nil {
+		return err
+	}
+
+	_, targetFD, metaFD, err := prepareRootDiskLocked(opts.RootDisk, PrepareOptions{
 		SubDir:           opts.SubDir,
 		ImageRef:         opts.ImageRef,
 		ImageDigest:      opts.ImageDigest,
@@ -247,15 +251,19 @@ func assembleRootfs(bundle, rootfs string, opts HookOptions, ownerUID, ownerGID 
 		OwnerUID:         ownerUID,
 		OwnerGID:         ownerGID,
 		CleanupBudget:    opts.CleanupBudget,
-	}); err != nil {
-		return err
-	}
-
-	targetFD, err := openTargetDir(opts.RootDisk, opts.SubDir, false)
+	})
 	if err != nil {
 		return err
 	}
 	fds = append(fds, targetFD)
+	unlockMeta := func() {
+		if metaFD >= 0 {
+			_ = unix.Close(metaFD)
+			metaFD = -1
+		}
+	}
+	defer unlockMeta()
+
 	upperFD, err := openPath(targetFD, UpperDir)
 	if err != nil {
 		return fmt.Errorf("open %s: %w", UpperDir, err)
@@ -290,6 +298,14 @@ func assembleRootfs(bundle, rootfs string, opts HookOptions, ownerUID, ownerGID 
 	_ = f.Close()
 	if parseErr != nil {
 		return parseErr
+	}
+
+	// Prevent mounting .overlay-nri-stage from propagating back to the host
+	// mount namespace when the bundle's mount is MS_SHARED (e.g. a Pod volume
+	// uses Bidirectional propagation). Non-recursive MS_SLAVE only changes the
+	// bundle's containing mount, preserving child volume propagation under rootfs.
+	if err := makeBundleMountSlave(bundle); err != nil {
+		return fmt.Errorf("isolate bundle mount propagation: %w", err)
 	}
 
 	bundleFD, err := unix.Open(bundle, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
@@ -393,6 +409,7 @@ func assembleRootfs(bundle, rootfs string, opts HookOptions, ownerUID, ownerGID 
 	if err := unix.Mount("overlay", merged, "overlay", 0, overlayOpts); err != nil {
 		return classifyOverlayMountError(err, userNS)
 	}
+	unlockMeta()
 
 	mergedFD, err := unix.Open(merged, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -633,6 +650,55 @@ func resizeShm(rootfs string, targetBytes int64) error {
 		return fmt.Errorf("remount dev/shm size=%d: %w", targetBytes, err)
 	}
 	return nil
+}
+
+func validateRootDiskDevice(rootDisk string, allowEmptyDir bool) error {
+	if err := validateRootDiskHostPath(rootDisk); err != nil {
+		return fmt.Errorf("invalid rootdisk path %q: %w", rootDisk, err)
+	}
+	cleanRoot := cleanAbsPath(rootDisk)
+	fd, err := unix.Openat2(unix.AT_FDCWD, cleanRoot, &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_NO_SYMLINKS,
+	})
+	if err != nil {
+		return fmt.Errorf("open rootdisk %s without symlinks: %w", cleanRoot, err)
+	}
+	defer func() { _ = unix.Close(fd) }()
+
+	if !allowEmptyDir {
+		var diskSt, hostRootSt unix.Stat_t
+		if err := unix.Fstat(fd, &diskSt); err != nil {
+			return fmt.Errorf("stat rootdisk %s: %w", cleanRoot, err)
+		}
+		if err := unix.Stat("/", &hostRootSt); err != nil {
+			return fmt.Errorf("stat host root '/': %w", err)
+		}
+		if diskSt.Dev == hostRootSt.Dev {
+			return fmt.Errorf("refusing rootdisk %s on host root filesystem (dev=%d); use a dedicated volume or enable --allow-emptydir", cleanRoot, diskSt.Dev)
+		}
+	}
+	return nil
+}
+
+func makeBundleMountSlave(bundle string) error {
+	err := unix.Mount("", bundle, "", unix.MS_SLAVE, "")
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, unix.EINVAL) {
+		return err
+	}
+	f, openErr := os.Open("/proc/self/mountinfo")
+	if openErr != nil {
+		return fmt.Errorf("open /proc/self/mountinfo: %w", openErr)
+	}
+	mountPoint, parseErr := MountPointForPathFromReader(f, bundle)
+	_ = f.Close()
+	if parseErr != nil {
+		return parseErr
+	}
+	return unix.Mount("", mountPoint, "", unix.MS_SLAVE, "")
 }
 
 var overlayOptEscaper = strings.NewReplacer(`\`, `\\`, `,`, `\,`, `:`, `\:`)

@@ -114,6 +114,41 @@ func DirectChildMountsFromReader(r io.Reader, rootfs string) (int, []MountEntry,
 	return rootfsID, children, nil
 }
 
+// MountPointForPathFromReader scans a mountinfo stream and returns the deepest
+// mount target that equals targetPath or is an ancestor directory of it.
+func MountPointForPathFromReader(r io.Reader, targetPath string) (string, error) {
+	clean := cleanAbsPath(targetPath)
+	best := ""
+	err := scanMountInfoLines(r, func(line []byte) error {
+		_, _, targetRaw, _, _, err := splitMountInfoFields(line)
+		if err != nil {
+			return err
+		}
+		var target string
+		if bytes.IndexByte(targetRaw, '\\') < 0 {
+			target = string(targetRaw)
+		} else {
+			target = unescapeMountBytes(targetRaw)
+		}
+		if target == "" || strings.IndexByte(target, 0) >= 0 {
+			return nil
+		}
+		if target == clean || isPathWithin(clean, target) {
+			if len(target) > len(best) {
+				best = target
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	if best == "" {
+		return "/", nil
+	}
+	return best, nil
+}
+
 // dropShadowedMounts removes direct children that are no longer reachable by
 // path: a mount whose target (or an ancestor directory of it below rootfs) was
 // mounted over later in mountinfo order is hidden, and MS_MOVE on its path
