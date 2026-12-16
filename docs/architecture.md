@@ -4,12 +4,12 @@
 
 ## 两阶段执行模型
 
-1. **NRI `CreateContainer` 桩（`--socket-path=/var/run/nri/nri.sock`）**：
-   - 仅订阅 `CreateContainer` 事件。
+1. **NRI 插件桩（`--socket-path=/var/run/nri/nri.sock`）**：
+   - 订阅 `CreateContainer`、`StopContainer`、`RemoveContainer` 和 `RemovePodSandbox` 事件，并在连接或重连时通过 `Synchronize` 从存活非停止容器重建每个 Pod 的 `(rootdisk, subdir)` 占用表（阻止同一 Pod 内并发共享同一 overlay 目标，同时支持 `initContainer` 退出后主容器顺序复用以及 DaemonSet 重启后的状态恢复）。
    - 执行零磁盘 I/O（并对未启用插件的 Pod 保持零堆内存分配的快速路径），确保耗时远低于 containerd 的 2 秒 `plugin_request_timeout`。
    - 识别 `--annotation-prefix`（默认为 `overlay.nri.scclabs.dev/`）前缀下的注解。
-   - 对已启用的容器执行可选集群策略校验（启动时一次性编译为哈希集合和前缀列表：`--allowed-namespaces`、`--excluded-namespaces`、`--allowed-rootdisk-prefixes`），同时校验 `mount.<c>` 与所有 `lower-mounts.<c>` 的宿主机源路径。
-   - 从容器可见的挂载列表中移除原始的 `mount.<c>` rootdisk 挂载和所有 `lower-mounts.<c>` 挂载；为 `ephemeral-paths.<c>` 添加全新 `tmpfs` 挂载（跳过容器 spec 中已存在的挂载路径）；注入 `OVERLAY_NRI_ACTIVE=1`（当 `--inject-status-env=true` 时）；并注入指向宿主机静态二进制（`--hook-path=/opt/overlay-nri/bin/overlay-nri`）的 OCI `CreateContainer` hook（使用固定最小 `PATH` 环境变量，且 `--hook-timeout` 向上取整为整秒；hook 的 `--cleanup-budget` 上限为该超时时间的一半）。
+   - 对已启用的容器执行集群策略与按 Pod 卷路径隔离校验（启动时一次性编译 `--allowed-namespaces`、`--excluded-namespaces`、`--allowed-rootdisk-prefixes`，并对 `--kubelet-dir` 下的路径始终强制校验 `<kubelet-dir>/pods/<podUID>/volumes/`），所有校验全部通过后才记录容器对 rootdisk 的占用。
+   - 从容器可见的挂载列表中移除原始的 `mount.<c>` rootdisk 挂载和所有 `lower-mounts.<c>` 挂载；为 `ephemeral-paths.<c>` 添加全新 `tmpfs` 挂载（跳过容器 spec 中已存在的挂载路径，并将位于该路径之下或 `ep == "/run"` 时位于 `/var/run/...` 之下的保留子挂载按原顺序重排到 `tmpfs` 之后，避免覆盖遮蔽）；注入 `OVERLAY_NRI_ACTIVE=1`（当 `--inject-status-env=true` 时）；并注入指向宿主机静态二进制（`--hook-path=/opt/overlay-nri/bin/overlay-nri`）的 OCI `CreateContainer` hook（使用固定最小 `PATH` 环境变量，且 `--hook-timeout` 向上取整为整秒；hook 的 `--cleanup-budget` 上限为该超时时间的一半）。
 2. **OCI `CreateContainer` Hook（`--oci-hook`）**：
    - 由 `runc`（或兼容的 OCI 运行时）在容器的 mount namespace 中、紧邻 `pivot_root` 和 `RuntimeDefault` Seccomp 配置之前调用。
    - 解析 bundle 中的 `config.json`，读取 `root.path` 以及 `linux.uidMappings` / `linux.gidMappings`（用于检测 `hostUsers: false` 用户命名空间）。
@@ -54,7 +54,7 @@
 
 在 `.meta/` 的独占 `flock` 锁保护下，`PrepareRootDisk` 按以下逻辑判定：
 
-1. **显式或声明式重置**：如果 `reset.<c>: "true"`，或者 `reset-generation.<c>` 非空、`upper/` 非空且 `.meta/base-image.json` 不存在或其中的 `resetGeneration` 与当前值不同，则执行重置。重置完成后，`.meta/base-image.json` 会记录新的 `resetGeneration`，后续使用相同令牌的重启均为幂等空操作。
+1. **显式或声明式重置**：如果 `reset.<c>: "true"`，或者 `reset-generation.<c>` 非空、目标已初始化（`upper/` 非空、`work/` 非空或 `.meta/base-image.json` 已存在）且其中的 `resetGeneration` 与当前值不同，则执行重置。重置完成后，`.meta/base-image.json` 会记录新的 `resetGeneration`，后续使用相同令牌的重启均为幂等空操作。
 2. **Digest 不匹配（`on-digest-mismatch.<c>`）**：当 `upper/` 非空且解析出的镜像 digest 与 `base-image.json` 中记录的不一致时：
    - `"fail"`（默认）：拒绝启动容器并返回不匹配错误。
    - `"reset"`：执行原子重置，递增 `rebaseCount`，并固定新的 digest 和 `resetGeneration`。
@@ -81,15 +81,15 @@
 
 ## 基础镜像解析与 CRI-O 兼容性
 
-基础镜像名称与 digest 按以下优先级顺序解析：
+基础镜像名称与 digest 按以下优先级顺序解析（运行时提供的真实 CRI 元数据优先，以防不可信 Pod 注解伪造镜像 digest）：
 
-1. Pod 注解 `overlay.nri.scclabs.dev/base-image.<c>` 和 `overlay.nri.scclabs.dev/base-digest.<c>`（建议在 NRI `Container.Image` 缺失的 containerd `< 2.1` 环境中使用）。
-2. NRI `Container.Image` 字段（`Name` / `Digest`）。
-3. CRI 容器注解，按顺序检查：
+1. NRI `Container.Image` 字段（`Name` / `Digest`）。
+2. CRI 容器注解，按顺序检查：
    - `io.kubernetes.cri.image-name`（containerd）
    - `io.kubernetes.cri-o.ImageName`（CRI-O）
-   - `io.kubernetes.cri-o.ImageRef`（CRI-O）
-4. 如果解析出的 `imageRef` 包含内嵌的 `@<algo>:<hex>` digest（或 CRI-O `ImageRef` 为裸 `sha256:`/`sha512:` digest）且 `imageDigest` 仍为空，则自动提取该 digest。所有解析出的 digest 均会经过格式校验；格式非法的 digest 会直接拒绝容器启动，而非静默忽略。
+   - `io.kubernetes.cri-o.ImageRef`（CRI-O，支持 `repo@sha256:...` 与裸 `sha256:`/`sha512:` digest）
+3. Pod 注解 `overlay.nri.scclabs.dev/base-image.<c>` 和 `overlay.nri.scclabs.dev/base-digest.<c>`：仅在运行时未提供对应字段时作为回退（例如 containerd `< 2.1`）。若运行时已提供 `imageDigest` 且同时配置了非空的 `base-digest.<c>`，两者归一化后的 digest 必须一致，否则将 fail-closed 拒绝创建容器。
+4. 无论 `imageDigest` 是否已非空，解析出的 `imageRef` 均始终通过 `ExtractImageDigest` 剥离内嵌的 `@<algo>:<hex>` 后缀（若 `imageDigest` 为空则提取该内嵌 digest；若两者均存在但冲突则拒绝启动）。所有解析出的引用和 digest 均会经过严格格式校验。
 
 ## 子挂载迁移
 

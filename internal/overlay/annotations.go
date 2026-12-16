@@ -54,10 +54,12 @@ const (
 	AnnotationKeySubDir = "subdir."
 	// AnnotationKeyVolatile enables the OverlayFS "volatile" mount option when "true".
 	AnnotationKeyVolatile = "volatile."
-	// AnnotationKeyBaseImage records the human-readable base image reference.
+	// AnnotationKeyBaseImage provides a fallback base image reference when
+	// runtime CRI image metadata is absent.
 	AnnotationKeyBaseImage = "base-image."
-	// AnnotationKeyBaseDigest pins the immutable base image digest and takes
-	// precedence over runtime-provided image metadata.
+	// AnnotationKeyBaseDigest supplies a fallback base image digest when runtime
+	// CRI digest metadata is absent, and asserts the expected digest (failing
+	// closed on mismatch) when runtime CRI digest metadata is present.
 	AnnotationKeyBaseDigest = "base-digest."
 )
 
@@ -437,26 +439,72 @@ func validateRootDiskHostPath(p string) error {
 	return nil
 }
 
-// ValidateKubeletPodVolumePath ensures src is strictly beneath
-// <kubeletDir>/pods/<podUID>/volumes/ when podUID is provided (or beneath
-// <kubeletDir>/pods/ when podUID is empty).
-func ValidateKubeletPodVolumePath(src, kubeletDir, podUID string) error {
+// isReadOnlyKubeletVolumePlugin reports whether plugin is a built-in read-only
+// projected Kubernetes volume plugin unsuitable as a rootdisk or overlay layer.
+func isReadOnlyKubeletVolumePlugin(plugin string) bool {
+	switch plugin {
+	case "kubernetes.io~secret",
+		"kubernetes.io~configmap",
+		"kubernetes.io~projected",
+		"kubernetes.io~downward-api":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseKubeletPodVolumePlugin(src, kubeletDir, podUID string) (string, error) {
 	if err := validateHostPath(kubeletDir); err != nil {
-		return fmt.Errorf("invalid kubelet dir %q: %w", kubeletDir, err)
+		return "", fmt.Errorf("invalid kubelet dir %q: %w", kubeletDir, err)
+	}
+	podUID = strings.TrimSpace(podUID)
+	if podUID == "" {
+		return "", fmt.Errorf("missing pod UID for kubelet volume confinement")
+	}
+	if HasControlChars(podUID) || strings.ContainsAny(podUID, "/\\") || podUID == "." || podUID == ".." {
+		return "", fmt.Errorf("invalid pod UID %q", podUID)
 	}
 	cleanKubelet := cleanAbsPath(kubeletDir)
 	cleanSrc := cleanAbsPath(src)
-	var requiredPrefix string
-	if podUID != "" {
-		if HasControlChars(podUID) || strings.ContainsAny(podUID, "/\\") || podUID == "." || podUID == ".." {
-			return fmt.Errorf("invalid pod UID %q", podUID)
-		}
-		requiredPrefix = cleanKubelet + "/pods/" + podUID + "/volumes"
-	} else {
-		requiredPrefix = cleanKubelet + "/pods"
-	}
+	requiredPrefix := cleanKubelet + "/pods/" + podUID + "/volumes"
 	if !isPathWithin(cleanSrc, requiredPrefix) {
-		return fmt.Errorf("source %q must be beneath %q", cleanSrc, requiredPrefix)
+		return "", fmt.Errorf("source %q must be beneath %q", cleanSrc, requiredPrefix)
+	}
+	rel := cleanSrc[len(requiredPrefix)+1:]
+	plugin, volRest, ok := strings.Cut(rel, "/")
+	if !ok || plugin == "" || volRest == "" {
+		return "", fmt.Errorf("source %q must reference a volume directory beneath %q", cleanSrc, requiredPrefix)
+	}
+	return plugin, nil
+}
+
+// ValidateKubeletPodVolumePath ensures podUID is non-empty, src is strictly
+// beneath <kubeletDir>/pods/<podUID>/volumes/<plugin>/<volume>, and src does
+// not point into a read-only Kubernetes volume plugin directory.
+func ValidateKubeletPodVolumePath(src, kubeletDir, podUID string) error {
+	plugin, err := parseKubeletPodVolumePlugin(src, kubeletDir, podUID)
+	if err != nil {
+		return err
+	}
+	if isReadOnlyKubeletVolumePlugin(plugin) {
+		return fmt.Errorf("refusing read-only Kubernetes volume plugin %q as overlay volume source %q", plugin, cleanAbsPath(src))
+	}
+	return nil
+}
+
+// ValidateKubeletRootDiskVolumePath enforces ValidateKubeletPodVolumePath for a
+// rootdisk source and also rejects kubernetes.io~empty-dir volumes unless
+// allowEmptyDir is true.
+func ValidateKubeletRootDiskVolumePath(src, kubeletDir, podUID string, allowEmptyDir bool) error {
+	plugin, err := parseKubeletPodVolumePlugin(src, kubeletDir, podUID)
+	if err != nil {
+		return err
+	}
+	if isReadOnlyKubeletVolumePlugin(plugin) {
+		return fmt.Errorf("refusing read-only Kubernetes volume plugin %q as rootdisk %q", plugin, cleanAbsPath(src))
+	}
+	if !allowEmptyDir && plugin == "kubernetes.io~empty-dir" {
+		return fmt.Errorf("refusing Kubernetes emptyDir volume %q as rootdisk; use a persistent volume or enable --allow-emptydir", cleanAbsPath(src))
 	}
 	return nil
 }
@@ -524,6 +572,16 @@ func ExtractImageDigest(ref string) (imageRef, digest string) {
 		}
 	}
 	return ref, ""
+}
+
+// canonicalDigest extracts the canonical "<algo>:<hex>" digest from either a
+// bare digest or a "repo@<algo>:<hex>" reference.
+func canonicalDigest(s string) string {
+	s = strings.TrimSpace(s)
+	if idx := strings.LastIndex(s, "@"); idx >= 0 && idx+1 < len(s) {
+		return s[idx+1:]
+	}
+	return s
 }
 
 // ParseByteSize parses a Kubernetes-style byte quantity (plain integer bytes or

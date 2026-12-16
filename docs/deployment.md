@@ -46,9 +46,14 @@ helm upgrade --install overlay-nri oci://ghcr.io/scclabs/charts/overlay-nri \
 | `injectStatusEnv` | `true` | 向由 `overlay-nri` 处理的容器注入 `OVERLAY_NRI_ACTIVE=1` |
 | `logging.level` | `"info"` | 守护进程日志级别（`debug`、`info`、`warn`、`error`） |
 | `logging.format` | `"text"` | 守护进程结构化日志格式（`text` 或 `json`） |
-| `policy.allowedRootdiskPrefixes` | `[]` | 允许作为 rootdisk 和 `lower-mounts` 源路径的宿主机路径前缀列表（为空时允许所有非保留宿主机路径） |
+| `policy.allowedRootdiskPrefixes` | `[]` | 允许作为 rootdisk 和 `lower-mounts` 源路径的宿主机路径前缀列表（位于 `policy.kubeletDir` 下的路径仍始终强制执行按 Pod UID 的卷目录隔离） |
 | `policy.allowedNamespaces` | `[]` | 允许启用插件的 Pod 命名空间白名单（为空时允许所有未被排除的命名空间） |
 | `policy.excludedNamespaces` | `[]` | 禁止启用插件的 Pod 命名空间黑名单（优先级高于 `allowedNamespaces`） |
+| `policy.kubeletDir` | `/var/lib/kubelet` | 宿主机 kubelet 根目录；所有位于该目录下（或 `allowedRootdiskPrefixes` 为空时）的卷源均被严格限制在 `<kubeletDir>/pods/<podUID>/volumes/` 下，并拒绝只读投影卷及未显式放行的 `emptyDir` |
+| `policy.allowEmptyDir` | `false` | 是否允许使用 Kubernetes `emptyDir` 卷、宿主机根分区或非挂载点目录作为 rootdisk（仅建议用于测试） |
+| `admissionPolicy.enabled` | `false` | 创建 `ValidatingAdmissionPolicy` 与 `ValidatingAdmissionPolicyBinding`，禁止非豁免调用方新增、修改或删除 `<annotationPrefix>*` Pod 注解，同时放行未改动这些注解的常规 Pod `UPDATE`（如 Kueue、VPA、kubelet、CNI 等控制器） |
+| `admissionPolicy.exemptGroups` | `["system:masters"]` | 允许管理 `<annotationPrefix>*` Pod 注解的豁免用户组列表（显式设为 `[]` 时保留空列表，不会回退到默认值） |
+| `admissionPolicy.exemptServiceAccounts` | `[]` | 允许管理 `<annotationPrefix>*` Pod 注解的豁免用户名列表；ServiceAccount 须填写完整的 `system:serviceaccount:<namespace>:<name>` 用户名 |
 | `metrics.enabled` | `false` | 启用 `/metrics` HTTP 监听、容器 `metrics` 端口及 ClusterIP `Service` |
 | `metrics.bindAddress` | `"0.0.0.0"` | 启用 `metrics.enabled=true` 时 `--metrics-addr` 的绑定地址 |
 | `metrics.port` | `9090` | `--metrics-addr`、容器 `metrics` 端口和 `Service` 使用的端口 |
@@ -86,9 +91,11 @@ helm upgrade --install overlay-nri oci://ghcr.io/scclabs/charts/overlay-nri \
 | `--inject-status-env` | 向由 `overlay-nri` 处理的容器注入 `OVERLAY_NRI_ACTIVE=1`（默认 `true`） |
 | `--log-level` | 结构化日志级别（`debug`、`info`、`warn`、`error`；默认 `info`） |
 | `--log-format` | 结构化日志及 `--preflight` 的输出格式（`text` 或 `json`；默认 `text`） |
-| `--allowed-rootdisk-prefixes` | 逗号分隔的宿主机路径前缀列表，允许用于 rootdisk 和 `lower-mounts` 源路径（按目录边界匹配） |
+| `--allowed-rootdisk-prefixes` | 逗号分隔的宿主机路径前缀列表，允许用于 rootdisk 和 `lower-mounts` 源路径（按目录边界匹配；位于 `--kubelet-dir` 下的路径仍会强制校验当前 Pod UID） |
 | `--allowed-namespaces` | 逗号分隔的命名空间白名单，仅允许列表中的命名空间启用插件 |
 | `--excluded-namespaces` | 逗号分隔的命名空间黑名单，拒绝列表中的命名空间启用插件 |
+| `--kubelet-dir` | 宿主机 kubelet 根目录（默认 `/var/lib/kubelet`），用于将卷源路径限制在 `<kubelet-dir>/pods/<podUID>/volumes/` 下，并拒绝 `secret`/`configmap`/`projected`/`downward-api` 只读卷及默认禁用的 `emptyDir` |
+| `--allow-emptydir` | 允许使用 Kubernetes `emptyDir` 卷、宿主机根分区或非挂载点目录作为 rootdisk（默认 `false`，仅用于测试） |
 | `--metrics-addr` | Prometheus `/metrics`、`/healthz` 和 `/readyz` 的 HTTP 监听地址（为空时禁用；例如 `0.0.0.0:9090`） |
 | `--version` | 打印二进制版本并退出 |
 
@@ -133,4 +140,4 @@ overlay-nri --inspect --rootdisk=/mnt/shared-pvc --subdir=containers/workspace
 
 - **默认零网络端口、零 RBAC**：在默认配置下（`metrics.enabled: false`、`serviceAccount.create: false`），Helm chart 不暴露任何容器端口，不创建 `Service`/`ServiceMonitor`/`ServiceAccount` 对象，并强制设置 `automountServiceAccountToken: false` 和 `enableServiceLinks: false`。即使手动启用 `metrics.enabled: true`，也不会申请任何 Kubernetes API 权限，且仍保持 `automountServiceAccountToken: false`。
 - **最小权限 DaemonSet 容器**：以 `allowPrivilegeEscalation: false`、`readOnlyRootFilesystem: true`、`seccompProfile: RuntimeDefault`、`/tmp` 挂载 `emptyDir.sizeLimit: 1Mi` 以及 `capabilities: drop ALL, add DAC_OVERRIDE` 运行（`DAC_OVERRIDE` 仅用于连接 containerd 的 `0700` NRI Socket 并将静态 hook 二进制原子安装到 `/opt/overlay-nri/bin`）。守护进程创建或探测的所有文件（hook 二进制、就绪文件与存活文件）均相对于目录描述符使用 `O_NOFOLLOW` 打开，拒绝植入的符号链接。
-- **加固的 OCI hook**：在 `runc` 应用 `RuntimeDefault` Seccomp 之前运行，对 rootdisk 元数据、子目录和 `/dev/shm` 调整大小使用 `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`（配合 `flock` 锁），对子挂载迁移使用 `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)`。
+- **加固的 OCI hook 与按 Pod 卷隔离**：NRI 阶段对所有位于 `--kubelet-dir` 下的源路径强制要求非空 Pod UID 并校验 `<kubelet-dir>/pods/<podUID>/volumes/` 边界（拒绝跨 Pod 卷引用、`secret`/`configmap`/`projected`/`downward-api` 只读卷以及未开启 `--allow-emptydir` 时的 `emptyDir`）。OCI hook 在 `runc` 应用 `RuntimeDefault` Seccomp 之前运行，对 rootdisk 顶层路径采用末级 `O_NOFOLLOW` 打开（兼容将 `/var` 或 `/var/lib/kubelet` 配置为管理员符号链接的节点，同时通过 `statx(STATX_ATTR_MOUNT_ROOT)` 拒绝任意分区上的非挂载点普通子目录），对 rootdisk 内部元数据、子目录和 `/dev/shm` 调整大小使用 `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`（配合 `flock` 锁），对子挂载迁移使用 `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)`。

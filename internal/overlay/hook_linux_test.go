@@ -682,6 +682,50 @@ func TestPrepareRootDiskResetGenerationAndMismatchPolicies(t *testing.T) {
 		}
 	})
 
+	t.Run("reset-generation resets non-empty work (e.g. volatile dirty) even when upper is empty", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "rootdisk")
+		mountTmpfs(t, root)
+
+		meta, err := PrepareRootDisk(root, PrepareOptions{
+			ImageRef:        "ubuntu:24.04",
+			ImageDigest:     "sha256:aaa",
+			ResetGeneration: "gen-1",
+		})
+		if err != nil {
+			t.Fatalf("PrepareRootDisk initial: %v", err)
+		}
+		if meta.RebaseCount != 0 || meta.ResetGeneration != "gen-1" {
+			t.Fatalf("unexpected initial meta: %+v", meta)
+		}
+
+		// Simulate Linux OverlayFS -o volatile leaving work/incompat/volatile/dirty
+		// with an empty upper/.
+		dirtyMarker := filepath.Join(root, WorkDir, "incompat", "volatile", "dirty")
+		if err := os.MkdirAll(filepath.Dir(dirtyMarker), 0o700); err != nil {
+			t.Fatalf("mkdir volatile incompat: %v", err)
+		}
+		if err := os.WriteFile(dirtyMarker, nil, 0o600); err != nil {
+			t.Fatalf("write volatile dirty marker: %v", err)
+		}
+
+		// Advancing reset-generation must run resetAt and clean work/, not consume
+		// the new generation token while leaving work/ dirty.
+		meta, err = PrepareRootDisk(root, PrepareOptions{
+			ImageRef:        "ubuntu:24.04",
+			ImageDigest:     "sha256:aaa",
+			ResetGeneration: "gen-2",
+		})
+		if err != nil {
+			t.Fatalf("PrepareRootDisk gen-2: %v", err)
+		}
+		if meta.RebaseCount != 1 || meta.ResetGeneration != "gen-2" {
+			t.Fatalf("unexpected meta after gen-2 reset: %+v", meta)
+		}
+		if _, err := os.Stat(dirtyMarker); !os.IsNotExist(err) {
+			t.Fatalf("expected work/incompat/volatile/dirty to be cleared, stat err=%v", err)
+		}
+	})
+
 	t.Run("reset-generation resets non-empty upper without existing meta", func(t *testing.T) {
 		root := filepath.Join(t.TempDir(), "rootdisk")
 		mountTmpfs(t, root)
@@ -1413,12 +1457,76 @@ func TestRunPreflight(t *testing.T) {
 	}
 }
 
+func TestValidateRootDiskDeviceAdminSymlinkAndMountpoint(t *testing.T) {
+	requireRoot(t)
+
+	base := t.TempDir()
+	realKubelet := filepath.Join(base, "data", "kubelet")
+	mountPoint := filepath.Join(realKubelet, "pods", "uid-1", "volumes", "kubernetes.io~csi", "pvc-1", "mount")
+	mountTmpfs(t, mountPoint)
+
+	// Intermediate symlink (/var/lib/kubelet -> /data/kubelet pattern) must succeed.
+	symlinkKubelet := filepath.Join(base, "kubelet-link")
+	if err := os.Symlink(realKubelet, symlinkKubelet); err != nil {
+		t.Fatalf("symlink kubelet dir: %v", err)
+	}
+	viaAdminSymlink := filepath.Join(symlinkKubelet, "pods", "uid-1", "volumes", "kubernetes.io~csi", "pvc-1", "mount")
+	if err := validateRootDiskDevice(viaAdminSymlink, false); err != nil {
+		t.Fatalf("validateRootDiskDevice rejected intermediate admin symlink: %v", err)
+	}
+
+	// Final-component symlink must be rejected.
+	finalSymlink := filepath.Join(base, "final-link")
+	if err := os.Symlink(mountPoint, finalSymlink); err != nil {
+		t.Fatalf("symlink final rootdisk: %v", err)
+	}
+	if err := validateRootDiskDevice(finalSymlink, false); err == nil {
+		t.Fatal("expected final-component symlink rootdisk to be rejected")
+	}
+
+	// Plain non-mountpoint subdirectory inside a separate mounted filesystem
+	// (simulating emptyDir on a dedicated /var/lib/kubelet partition) must be
+	// rejected when allowEmptyDir is false (on STATX_ATTR_MOUNT_ROOT kernels)
+	// and accepted when allowEmptyDir is true.
+	plainSubdir := filepath.Join(mountPoint, "plain-emptydir")
+	if err := os.MkdirAll(plainSubdir, 0o755); err != nil {
+		t.Fatalf("mkdir plainSubdir: %v", err)
+	}
+	fd, err := unix.Open(plainSubdir, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("open plainSubdir: %v", err)
+	}
+	_, statxSupported, statxErr := isFDMountRoot(fd)
+	_ = unix.Close(fd)
+	if statxErr != nil {
+		t.Fatalf("isFDMountRoot: %v", statxErr)
+	}
+	if statxSupported {
+		if err := validateRootDiskDevice(plainSubdir, false); err == nil {
+			t.Fatal("expected non-mountpoint subdirectory on separate filesystem to be rejected when allowEmptyDir=false")
+		}
+	}
+	if err := validateRootDiskDevice(plainSubdir, true); err != nil {
+		t.Fatalf("validateRootDiskDevice with allowEmptyDir=true rejected plainSubdir: %v", err)
+	}
+
+	// Also verify probeSupportsUserXattr cleans up its temporary attribute.
+	if supported, err := probeSupportsUserXattr(mountPoint); err != nil {
+		t.Fatalf("probeSupportsUserXattr: %v", err)
+	} else if supported {
+		var buf [8]byte
+		if _, xerr := unix.Getxattr(mountPoint, "user.overlay_probe", buf[:]); !errors.Is(xerr, unix.ENODATA) {
+			t.Fatalf("expected user.overlay_probe to be removed, getxattr err=%v", xerr)
+		}
+	}
+}
+
 func TestClassifyOverlayMountErrorAndSubDirValidation(t *testing.T) {
 	if got := classifyOverlayMountError(nil, false); got != nil {
 		t.Fatalf("expected nil for nil err, got %v", got)
 	}
 	errPlain := classifyOverlayMountError(unix.EINVAL, false)
-	if !errors.Is(errPlain, unix.EINVAL) || !strings.Contains(errPlain.Error(), "5.11") {
+	if !errors.Is(errPlain, unix.EINVAL) || !strings.Contains(errPlain.Error(), "5.11") || !strings.Contains(errPlain.Error(), "work/incompat/volatile/dirty") {
 		t.Fatalf("unexpected EINVAL classification: %v", errPlain)
 	}
 	errUserNS := classifyOverlayMountError(unix.EOPNOTSUPP, true)

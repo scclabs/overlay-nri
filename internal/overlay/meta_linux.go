@@ -154,15 +154,18 @@ func openTargetDir(rootDisk, subDir string, create bool) (int, error) {
 }
 
 func prepareLocked(targetFD, metaFD int, existing *BaseImageMeta, opts PrepareOptions) (BaseImageMeta, error) {
-	upperEmpty := true
+	upperEmpty, workEmpty := true, true
 	if !opts.Reset {
 		var err error
 		if upperEmpty, err = dirIsEmptyAt(targetFD, UpperDir); err != nil {
 			return BaseImageMeta{}, err
 		}
+		if workEmpty, err = dirIsEmptyAt(targetFD, WorkDir); err != nil {
+			return BaseImageMeta{}, err
+		}
 	}
 	generationChanged := opts.ResetGeneration != "" && (existing == nil || existing.ResetGeneration != opts.ResetGeneration)
-	if opts.Reset || (generationChanged && !upperEmpty) {
+	if opts.Reset || (generationChanged && (!upperEmpty || !workEmpty || existing != nil)) {
 		return resetAt(targetFD, metaFD, existing, opts)
 	}
 	if err := ensureOverlayDirsAt(targetFD); err != nil {
@@ -334,11 +337,7 @@ func ensureOverlayDirsAt(targetFD int) error {
 // normalizeDigest extracts the canonical "<algo>:<hex>" digest from either a
 // bare digest or a "repo@<algo>:<hex>" reference.
 func normalizeDigest(s string) string {
-	s = strings.TrimSpace(s)
-	if idx := strings.LastIndex(s, "@"); idx >= 0 && idx+1 < len(s) {
-		return s[idx+1:]
-	}
-	return s
+	return canonicalDigest(s)
 }
 
 func readBaseImageMetaAt(metaFD int) (*BaseImageMeta, error) {

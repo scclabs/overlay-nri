@@ -1,5 +1,10 @@
 {{- if and .Values.admissionPolicy .Values.admissionPolicy.enabled }}
 {{- $prefix := default "overlay.nri.scclabs.dev/" .Values.annotationPrefix -}}
+{{- $exemptGroups := list "system:masters" -}}
+{{- if hasKey .Values.admissionPolicy "exemptGroups" -}}
+{{- $exemptGroups = default (list) .Values.admissionPolicy.exemptGroups -}}
+{{- end -}}
+{{- $exemptServiceAccounts := default (list) .Values.admissionPolicy.exemptServiceAccounts -}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -14,18 +19,34 @@ spec:
         apiVersions: ["v1"]
         operations: ["CREATE", "UPDATE"]
         resources: ["pods"]
-  variables:
-    - name: hasOverlayAnnotations
-      expression: "has(object.metadata.annotations) && object.metadata.annotations.exists(k, k.startsWith('{{ $prefix }}'))"
-    - name: isExempt
+  matchConditions:
+    - name: skip-exempt-callers
       expression: >-
-        request.userInfo.groups.exists(g, g in [{{- range $i, $g := .Values.admissionPolicy.exemptGroups }}{{ if $i }}, {{ end }}'{{ $g }}'{{- end }}])
-        {{- if .Values.admissionPolicy.exemptServiceAccounts }}
-        || request.userInfo.username in [{{- range $i, $sa := .Values.admissionPolicy.exemptServiceAccounts }}{{ if $i }}, {{ end }}'{{ $sa }}'{{- end }}]
-        {{- end }}
+        !({{ $exemptServiceAccounts | toJson }}.exists(u, request.userInfo.username == u) ||
+        {{ $exemptGroups | toJson }}.exists(g, g in request.userInfo.groups))
+  variables:
+    - name: isCreate
+      expression: "request.operation == 'CREATE'"
   validations:
-    - expression: "!variables.hasOverlayAnnotations || variables.isExempt"
-      message: "Direct use of {{ $prefix }} Pod annotations is restricted to authorized controllers and cluster administrators."
+    # On CREATE, forbid any <prefix>* annotation from non-exempt callers.
+    # On UPDATE, allow non-exempt controllers (e.g. Kueue, VPA, kubelet, CNI)
+    # when all <prefix>* annotations remain identical to oldObject, while
+    # blocking any addition, modification, or removal by non-exempt callers.
+    - expression: >-
+        variables.isCreate
+          ? (!has(object.metadata.annotations) ||
+             object.metadata.annotations.all(k, !k.startsWith({{ $prefix | toJson }})))
+          : ((!has(object.metadata.annotations) ||
+              object.metadata.annotations.all(k,
+                !k.startsWith({{ $prefix | toJson }}) ||
+                (has(oldObject.metadata.annotations) && (k in oldObject.metadata.annotations) &&
+                 oldObject.metadata.annotations[k] == object.metadata.annotations[k]))) &&
+             (!has(oldObject.metadata.annotations) ||
+              oldObject.metadata.annotations.all(k,
+                !k.startsWith({{ $prefix | toJson }}) ||
+                (has(object.metadata.annotations) && (k in object.metadata.annotations) &&
+                 object.metadata.annotations[k] == oldObject.metadata.annotations[k]))))
+      message: {{ printf "Direct use or modification of %s* Pod annotations is restricted to authorized controllers and cluster administrators." $prefix | toJson }}
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -35,5 +56,6 @@ metadata:
     {{- include "overlay-nri.labels" . | nindent 4 }}
 spec:
   policyName: {{ .Release.Name }}-annotations
-  validationActions: [Deny]
+  validationActions:
+    - Deny
 {{- end }}

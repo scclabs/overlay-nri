@@ -657,28 +657,55 @@ func validateRootDiskDevice(rootDisk string, allowEmptyDir bool) error {
 		return fmt.Errorf("invalid rootdisk path %q: %w", rootDisk, err)
 	}
 	cleanRoot := cleanAbsPath(rootDisk)
-	fd, err := unix.Openat2(unix.AT_FDCWD, cleanRoot, &unix.OpenHow{
-		Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC,
-		Resolve: unix.RESOLVE_NO_SYMLINKS,
-	})
+	// Enforce O_NOFOLLOW on the final path component (matching openTargetDir and
+	// lowerdir) so nodes where /var or /var/lib/kubelet is an administrator
+	// symlink continue to work while symlinks at cleanRoot itself are rejected.
+	fd, err := unix.Open(cleanRoot, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return fmt.Errorf("open rootdisk %s without symlinks: %w", cleanRoot, err)
+		return fmt.Errorf("open rootdisk %s: %w", cleanRoot, err)
 	}
 	defer func() { _ = unix.Close(fd) }()
 
+	var diskSt unix.Stat_t
+	if err := unix.Fstat(fd, &diskSt); err != nil {
+		return fmt.Errorf("stat rootdisk %s: %w", cleanRoot, err)
+	}
+	if diskSt.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return fmt.Errorf("rootdisk %s is not a directory", cleanRoot)
+	}
+
 	if !allowEmptyDir {
-		var diskSt, hostRootSt unix.Stat_t
-		if err := unix.Fstat(fd, &diskSt); err != nil {
-			return fmt.Errorf("stat rootdisk %s: %w", cleanRoot, err)
-		}
+		var hostRootSt unix.Stat_t
 		if err := unix.Stat("/", &hostRootSt); err != nil {
 			return fmt.Errorf("stat host root '/': %w", err)
 		}
 		if diskSt.Dev == hostRootSt.Dev {
 			return fmt.Errorf("refusing rootdisk %s on host root filesystem (dev=%d); use a dedicated volume or enable --allow-emptydir", cleanRoot, diskSt.Dev)
 		}
+		isMount, supported, err := isFDMountRoot(fd)
+		if err != nil {
+			return fmt.Errorf("statx rootdisk %s: %w", cleanRoot, err)
+		}
+		if supported && !isMount {
+			return fmt.Errorf("refusing non-mountpoint rootdisk %s; use a dedicated mounted volume or enable --allow-emptydir", cleanRoot)
+		}
 	}
 	return nil
+}
+
+func isFDMountRoot(fd int) (isMount, supported bool, err error) {
+	var sx unix.Statx_t
+	err = unix.Statx(fd, "", unix.AT_EMPTY_PATH|unix.AT_SYMLINK_NOFOLLOW|unix.AT_STATX_DONT_SYNC, unix.STATX_BASIC_STATS, &sx)
+	if err != nil {
+		if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EOPNOTSUPP) {
+			return false, false, nil
+		}
+		return false, false, err
+	}
+	if sx.Attributes_mask&unix.STATX_ATTR_MOUNT_ROOT == 0 {
+		return false, false, nil
+	}
+	return sx.Attributes&unix.STATX_ATTR_MOUNT_ROOT != 0, true, nil
 }
 
 func makeBundleMountSlave(bundle string) error {
@@ -714,9 +741,9 @@ func classifyOverlayMountError(err error, userNS bool) error {
 	switch {
 	case errors.Is(err, unix.EINVAL), errors.Is(err, unix.EOPNOTSUPP):
 		if userNS {
-			return fmt.Errorf("mount overlayfs: %w (hint: userxattr requires Linux >= 5.11, hostUsers: false / user namespace support requires Linux >= 6.3, and the backing rootdisk filesystem must support d_type/ftype=1 and user.* xattrs; if volatile was previously used after an unclean shutdown, clear work/ via reset)", err)
+			return fmt.Errorf("mount overlayfs: %w (hint: userxattr requires Linux >= 5.11, hostUsers: false / user namespace support requires Linux >= 6.3, and the backing rootdisk filesystem must support d_type/ftype=1 and user.* xattrs; if volatile was previously mounted, Linux marks work/incompat/volatile/dirty permanently even after a clean unmount—advance reset-generation or set reset=true before remounting)", err)
 		}
-		return fmt.Errorf("mount overlayfs: %w (hint: userxattr requires Linux >= 5.11 and the backing rootdisk filesystem must support d_type/ftype=1 and user.* xattrs; if volatile was previously used after an unclean shutdown, clear work/ via reset)", err)
+		return fmt.Errorf("mount overlayfs: %w (hint: userxattr requires Linux >= 5.11 and the backing rootdisk filesystem must support d_type/ftype=1 and user.* xattrs; if volatile was previously mounted, Linux marks work/incompat/volatile/dirty permanently even after a clean unmount—advance reset-generation or set reset=true before remounting)", err)
 	case errors.Is(err, unix.ENOSPC):
 		return fmt.Errorf("mount overlayfs: %w (rootdisk filesystem is out of disk space or inodes)", err)
 	case errors.Is(err, unix.EROFS):
