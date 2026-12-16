@@ -172,8 +172,8 @@ func parseFlags(args []string, stderr io.Writer) (*options, error) {
 	fs.StringVar(&o.allowedRootdiskPrefixes, "allowed-rootdisk-prefixes", "", "Comma-separated host path prefixes allowed for rootdisk and lower-mounts sources.")
 	fs.StringVar(&o.allowedNamespaces, "allowed-namespaces", "", "Comma-separated allowlist of Pod namespaces permitted to opt in.")
 	fs.StringVar(&o.excludedNamespaces, "excluded-namespaces", "", "Comma-separated denylist of Pod namespaces blocked from opting in.")
-	fs.StringVar(&o.kubeletDir, "kubelet-dir", overlay.DefaultKubeletDir, "Host kubelet root directory used to constrain volume sources to <kubelet-dir>/pods/<podUID>/volumes/ when --allowed-rootdisk-prefixes is unset.")
-	fs.BoolVar(&o.allowEmptyDir, "allow-emptydir", false, "Allow rootdisks backed by the host root filesystem (e.g. emptyDir on /); intended for testing only.")
+	fs.StringVar(&o.kubeletDir, "kubelet-dir", overlay.DefaultKubeletDir, "Host kubelet root directory used to constrain volume sources under <kubelet-dir> (or all sources when --allowed-rootdisk-prefixes is unset) to <kubelet-dir>/pods/<podUID>/volumes/.")
+	fs.BoolVar(&o.allowEmptyDir, "allow-emptydir", false, "Allow Kubernetes emptyDir volumes and host-root / non-mountpoint rootdisks; intended for testing only.")
 	fs.StringVar(&o.metricsAddr, "metrics-addr", "", "Optional listen address for /metrics, /healthz, and /readyz (disabled when empty).")
 
 	fs.StringVar(&o.rootDisk, "rootdisk", "", "Host path of the persistent rootdisk volume (--oci-hook / --inspect).")
@@ -648,6 +648,7 @@ func runNRILoop(ctx context.Context, p *overlay.Plugin, o *options, metrics *ove
 			metrics.SetConnected(false)
 			metrics.IncReconnect()
 			s.Wait()
+			_, _ = p.Synchronize(ctx, nil, nil)
 			if !sleepOrDone(ctx, time.Second) {
 				return 0
 			}

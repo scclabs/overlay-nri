@@ -203,6 +203,19 @@ func checkOverlayFSProc() PreflightCheck {
 	}
 }
 
+func probeSupportsUserXattr(dir string) (bool, error) {
+	const probeAttr = "user.overlay_probe"
+	err := unix.Setxattr(dir, probeAttr, []byte("1"), 0)
+	if err == nil {
+		_ = unix.Removexattr(dir, probeAttr)
+		return true, nil
+	}
+	if errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOTSUP) {
+		return false, nil
+	}
+	return false, err
+}
+
 func checkUserxattrMountProbe() PreflightCheck {
 	if os.Geteuid() != 0 {
 		return PreflightCheck{
@@ -239,8 +252,49 @@ func checkUserxattrMountProbe() PreflightCheck {
 	defer func() { _ = unix.Unmount(tmpDir, unix.MNT_DETACH) }()
 	_ = unix.Mount("", tmpDir, "", unix.MS_PRIVATE, "")
 
-	for _, sub := range []string{"lower", "upper", "work", "merged"} {
-		if err := os.Mkdir(filepath.Join(tmpDir, sub), 0o755); err != nil {
+	merged := filepath.Join(tmpDir, "merged")
+	if err := os.Mkdir(merged, 0o755); err != nil {
+		return PreflightCheck{
+			Name:   "userxattr",
+			Status: preflightStatusFail,
+			Detail: fmt.Sprintf("create probe merged dir: %v", err),
+		}
+	}
+
+	// Linux 5.11-6.5 supports OverlayFS userxattr on ext4/xfs, but tmpfs only
+	// gained user.* xattr support in Linux 6.6. Fall back to /var/tmp on disk
+	// for lower/upper/work while keeping merged inside the private tmpfs.
+	backingDir := tmpDir
+	tmpfsXattr, err := probeSupportsUserXattr(tmpDir)
+	if err != nil {
+		if errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) {
+			return PreflightCheck{
+				Name:   "userxattr",
+				Status: preflightStatusOK,
+				Detail: fmt.Sprintf("skipped live userxattr mount probe without privilege: %v", err),
+			}
+		}
+		return PreflightCheck{
+			Name:   "userxattr",
+			Status: preflightStatusFail,
+			Detail: fmt.Sprintf("probe user.* xattr on tmpfs: %v", err),
+		}
+	}
+	if !tmpfsXattr {
+		diskDir, diskErr := os.MkdirTemp("/var/tmp", "overlay-nri-preflight-*")
+		if diskErr != nil {
+			return PreflightCheck{
+				Name:   "userxattr",
+				Status: preflightStatusFail,
+				Detail: fmt.Sprintf("tmpfs lacks user.* xattrs and creating /var/tmp probe dir failed: %v", diskErr),
+			}
+		}
+		defer func() { _ = os.RemoveAll(diskDir) }()
+		backingDir = diskDir
+	}
+
+	for _, sub := range []string{"lower", "upper", "work"} {
+		if err := os.Mkdir(filepath.Join(backingDir, sub), 0o755); err != nil {
 			return PreflightCheck{
 				Name:   "userxattr",
 				Status: preflightStatusFail,
@@ -251,11 +305,10 @@ func checkUserxattrMountProbe() PreflightCheck {
 
 	opts := fmt.Sprintf(
 		"lowerdir=%s,upperdir=%s,workdir=%s,metacopy=off,index=off,redirect_dir=nofollow,userxattr",
-		escapeOverlayOpt(filepath.Join(tmpDir, "lower")),
-		escapeOverlayOpt(filepath.Join(tmpDir, "upper")),
-		escapeOverlayOpt(filepath.Join(tmpDir, "work")),
+		escapeOverlayOpt(filepath.Join(backingDir, "lower")),
+		escapeOverlayOpt(filepath.Join(backingDir, "upper")),
+		escapeOverlayOpt(filepath.Join(backingDir, "work")),
 	)
-	merged := filepath.Join(tmpDir, "merged")
 	if err := unix.Mount("overlay", merged, "overlay", 0, opts); err != nil {
 		if errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) {
 			return PreflightCheck{

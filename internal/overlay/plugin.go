@@ -35,8 +35,9 @@ type Policy struct {
 	AllowedRootdiskPrefixes []string
 	AllowedNamespaces       []string
 	ExcludedNamespaces      []string
-	// KubeletDir, when non-empty and AllowedRootdiskPrefixes is empty, restricts
-	// volume sources to <KubeletDir>/pods/<podUID>/volumes/.
+	// KubeletDir, when non-empty, confines volume sources under KubeletDir (or
+	// all sources when AllowedRootdiskPrefixes is empty) to
+	// <KubeletDir>/pods/<podUID>/volumes/.
 	KubeletDir string
 	// AllowEmptyDir permits rootdisks backed by the host root filesystem
 	// (e.g. emptyDir on /). Disabled by default for host isolation.
@@ -101,12 +102,17 @@ func (c *compiledPolicy) allowsSource(src string) bool {
 	return false
 }
 
-// Plugin implements the stateless containerd NRI CreateContainer plugin.
+type rootDiskClaim struct {
+	containerName string
+	containerID   string
+}
+
+// Plugin implements the containerd NRI plugin for overlay-nri.
 // It performs zero disk I/O inside CreateContainer so it always completes well
 // below containerd's plugin request timeout; disk metadata validation, reset,
 // and OverlayFS assembly run inside the injected OCI CreateContainer hook.
 //
-// Exported fields must not be modified after the first CreateContainer call.
+// Exported fields must not be modified after the first NRI call.
 type Plugin struct {
 	// AnnotationPrefix overrides DefaultAnnotationPrefix when non-empty.
 	AnnotationPrefix string
@@ -129,7 +135,7 @@ type Plugin struct {
 	policy   compiledPolicy
 
 	podMountsMu sync.Mutex
-	podMounts   map[string]map[string]string
+	podMounts   map[string]map[string]rootDiskClaim
 }
 
 func (p *Plugin) init() error {
@@ -180,13 +186,113 @@ func (p *Plugin) observeMetric(result string, start time.Time) {
 	}
 }
 
-// Configure subscribes to CreateContainer and RemovePodSandbox events.
+// Configure subscribes to container and pod lifecycle events needed for overlay
+// injection and rootdisk claim release.
 func (p *Plugin) Configure(_ context.Context, _, runtimeName, runtimeVersion string) (api.EventMask, error) {
 	if err := p.init(); err != nil {
 		return 0, err
 	}
 	p.logger().Info("Configured NRI plugin", "runtime", runtimeName, "version", runtimeVersion)
-	return api.ParseEventMask("CreateContainer,RemovePodSandbox")
+	return api.ParseEventMask("CreateContainer,StopContainer,RemoveContainer,RemovePodSandbox")
+}
+
+// Synchronize clears and rebuilds per-pod rootdisk claims from live
+// non-stopped containers on NRI connect or reconnect.
+func (p *Plugin) Synchronize(_ context.Context, pods []*api.PodSandbox, containers []*api.Container) ([]*api.ContainerUpdate, error) {
+	if err := p.init(); err != nil {
+		return nil, err
+	}
+	podByID := make(map[string]*api.PodSandbox, len(pods))
+	for _, pod := range pods {
+		if pod != nil && pod.GetId() != "" {
+			podByID[pod.GetId()] = pod
+		}
+	}
+	var rebuilt map[string]map[string]rootDiskClaim
+	for _, ctr := range containers {
+		if ctr == nil || ctr.GetState() == api.ContainerState_CONTAINER_STOPPED {
+			continue
+		}
+		podID := ctr.GetPodSandboxId()
+		pod := podByID[podID]
+		if pod == nil {
+			continue
+		}
+		rootSrc, subDir, ok := p.extractSynchronizedRootDisk(pod, ctr)
+		if !ok {
+			continue
+		}
+		if rebuilt == nil {
+			rebuilt = make(map[string]map[string]rootDiskClaim)
+		}
+		claims := rebuilt[podID]
+		if claims == nil {
+			claims = make(map[string]rootDiskClaim)
+			rebuilt[podID] = claims
+		}
+		claims[rootSrc+"\x00"+subDir] = rootDiskClaim{
+			containerName: ctr.GetName(),
+			containerID:   ctr.GetId(),
+		}
+	}
+	p.podMountsMu.Lock()
+	p.podMounts = rebuilt
+	p.podMountsMu.Unlock()
+	return nil, nil
+}
+
+func (p *Plugin) extractSynchronizedRootDisk(pod *api.PodSandbox, ctr *api.Container) (rootSrc, subDir string, ok bool) {
+	cfg, hasOptIn, cfgErr := parseContainerConfig(pod.GetAnnotations(), p.prefix, ctr.GetName())
+	for _, h := range ctr.GetHooks().GetCreateContainer() {
+		args := h.GetArgs()
+		if !slices.Contains(args, "--oci-hook") {
+			continue
+		}
+		var hookRoot, hookSub string
+		var foundSub bool
+		for _, a := range args {
+			if v, found := strings.CutPrefix(a, "--rootdisk="); found {
+				hookRoot = strings.TrimSpace(v)
+			} else if v, found := strings.CutPrefix(a, "--subdir="); found {
+				hookSub = v
+				foundSub = true
+			}
+		}
+		if hookRoot != "" && validateRootDiskHostPath(hookRoot) == nil {
+			if !foundSub && hasOptIn && cfgErr == nil {
+				hookSub = cfg.SubDir
+			}
+			return cleanAbsPath(hookRoot), hookSub, true
+		}
+	}
+	if !hasOptIn || cfgErr != nil {
+		return "", "", false
+	}
+	for _, m := range ctr.GetMounts() {
+		dst := m.GetDestination()
+		if dst == "" || cleanAbsPath(dst) != cfg.MountPath {
+			continue
+		}
+		src := strings.TrimSpace(m.GetSource())
+		if src == "" || validateRootDiskHostPath(src) != nil {
+			return "", "", false
+		}
+		return cleanAbsPath(src), cfg.SubDir, true
+	}
+	return "", "", false
+}
+
+// StopContainer releases per-container rootdisk claims when a container stops,
+// allowing sequential initContainer -> container rootdisk usage.
+func (p *Plugin) StopContainer(_ context.Context, pod *api.PodSandbox, ctr *api.Container) ([]*api.ContainerUpdate, error) {
+	p.releaseContainerClaim(pod, ctr)
+	return nil, nil
+}
+
+// RemoveContainer releases per-container rootdisk claims when a container is removed.
+func (p *Plugin) RemoveContainer(_ context.Context, pod *api.PodSandbox, ctr *api.Container) error {
+	p.releaseContainerClaim(pod, ctr)
+	return nil
 }
 
 // RemovePodSandbox releases per-pod rootdisk tracking state when a sandbox is removed.
@@ -282,9 +388,6 @@ func (p *Plugin) createContainer(pod *api.PodSandbox, ctr *api.Container) (*api.
 	if slices.Contains(rootMount.GetOptions(), "ro") {
 		return nil, reject("mount %q is read-only; rootdisk must be writable", cfg.MountPath)
 	}
-	if err := p.claimPodRootDisk(pod.GetId(), ctrName, rootSrc, cfg.SubDir); err != nil {
-		return nil, reject("%v", err)
-	}
 
 	lowerDirs := make([]string, len(cfg.LowerMounts))
 	for i, dst := range cfg.LowerMounts {
@@ -309,6 +412,10 @@ func (p *Plugin) createContainer(pod *api.PodSandbox, ctr *api.Container) (*api.
 	imageRef, imageDigest, err := resolveContainerImage(&cfg, ctr)
 	if err != nil {
 		return nil, reject("invalid image metadata: %v", err)
+	}
+
+	if err := p.claimPodRootDisk(pod.GetId(), ctr.GetId(), ctrName, rootSrc, cfg.SubDir); err != nil {
+		return nil, reject("%v", err)
 	}
 
 	shmBytes := cfg.ShmSizeBytes
@@ -360,18 +467,45 @@ func (p *Plugin) createContainer(pod *api.PodSandbox, ctr *api.Container) (*api.
 	for _, m := range lowerMounts[:len(cfg.LowerMounts)] {
 		adjust.RemoveMount(m.GetDestination())
 	}
+	var addedEphemeral []string
 	for _, ep := range cfg.EphemeralPaths {
 		if existing := findMount(mounts, ep); existing != nil {
 			p.logger().Info("Skipping ephemeral path already mounted in container",
 				"pod", ns+"/"+podName, "container", ctrName, "path", ep)
 			continue
 		}
+		addedEphemeral = append(addedEphemeral, ep)
+	}
+	for idx, ep := range addedEphemeral {
 		adjust.AddMount(&api.Mount{
 			Destination: ep,
 			Type:        "tmpfs",
 			Source:      "tmpfs",
 			Options:     []string{"rw", "nosuid", "nodev", "relatime"},
 		})
+		// Re-queue retained child mounts strictly beneath ep (or beneath /var/run
+		// when ep == "/run", as container images symlink /var/run -> /run) in
+		// original order so runc mounts the ep tmpfs before nested submounts.
+		for _, m := range mounts {
+			rawDst := m.GetDestination()
+			if rawDst == "" {
+				continue
+			}
+			cleanDst := cleanAbsPath(rawDst)
+			if cleanDst == cfg.MountPath || slices.Contains(cfg.LowerMounts, cleanDst) {
+				continue
+			}
+			if !isEphemeralChildMount(ep, cleanDst) || hasLaterMatchingEphemeral(addedEphemeral[idx+1:], cleanDst) {
+				continue
+			}
+			adjust.RemoveMount(rawDst)
+			adjust.AddMount(&api.Mount{
+				Destination: rawDst,
+				Type:        m.GetType(),
+				Source:      m.GetSource(),
+				Options:     slices.Clone(m.GetOptions()),
+			})
+		}
 	}
 	hook := &api.Hook{Path: p.hookBin, Args: args, Env: []string{HookEnvPath}}
 	if p.hookTO > 0 {
@@ -391,9 +525,22 @@ func (p *Plugin) createContainer(pod *api.PodSandbox, ctr *api.Container) (*api.
 	return adjust, nil
 }
 
-// claimPodRootDisk ensures two different containers in the same Pod cannot
+func isEphemeralChildMount(ep, cleanDst string) bool {
+	return isPathWithin(cleanDst, ep) || (ep == "/run" && isPathWithin(cleanDst, "/var/run"))
+}
+
+func hasLaterMatchingEphemeral(later []string, cleanDst string) bool {
+	for _, ep := range later {
+		if isEphemeralChildMount(ep, cleanDst) {
+			return true
+		}
+	}
+	return false
+}
+
+// claimPodRootDisk ensures two different live containers in the same Pod cannot
 // mount the same (rootSrc, subDir) overlay target concurrently.
-func (p *Plugin) claimPodRootDisk(podID, ctrName, rootSrc, subDir string) error {
+func (p *Plugin) claimPodRootDisk(podID, ctrID, ctrName, rootSrc, subDir string) error {
 	if podID == "" {
 		return nil
 	}
@@ -401,18 +548,67 @@ func (p *Plugin) claimPodRootDisk(podID, ctrName, rootSrc, subDir string) error 
 	p.podMountsMu.Lock()
 	defer p.podMountsMu.Unlock()
 	if p.podMounts == nil {
-		p.podMounts = make(map[string]map[string]string)
+		p.podMounts = make(map[string]map[string]rootDiskClaim)
 	}
 	claims := p.podMounts[podID]
 	if claims == nil {
-		claims = make(map[string]string)
+		claims = make(map[string]rootDiskClaim)
 		p.podMounts[podID] = claims
 	}
-	if existing, ok := claims[key]; ok && existing != ctrName {
-		return fmt.Errorf("rootdisk %q (subdir %q) is already mounted by container %q in the same pod", rootSrc, subDir, existing)
+	if existing, ok := claims[key]; ok && existing.containerName != ctrName {
+		return fmt.Errorf("rootdisk %q (subdir %q) is already mounted by container %q in the same pod", rootSrc, subDir, existing.containerName)
 	}
-	claims[key] = ctrName
+	claims[key] = rootDiskClaim{containerName: ctrName, containerID: ctrID}
 	return nil
+}
+
+func (p *Plugin) releaseContainerClaim(pod *api.PodSandbox, ctr *api.Container) {
+	if ctr == nil {
+		return
+	}
+	podID := ""
+	if pod != nil {
+		podID = pod.GetId()
+	}
+	if podID == "" {
+		podID = ctr.GetPodSandboxId()
+	}
+	ctrID, ctrName := ctr.GetId(), ctr.GetName()
+	if ctrID == "" && ctrName == "" {
+		return
+	}
+	p.podMountsMu.Lock()
+	defer p.podMountsMu.Unlock()
+	if len(p.podMounts) == 0 {
+		return
+	}
+	releaseFrom := func(pid string, claims map[string]rootDiskClaim) {
+		for k, cl := range claims {
+			var match bool
+			if cl.containerID != "" && ctrID != "" {
+				match = cl.containerID == ctrID
+			} else {
+				match = ctrName != "" && cl.containerName == ctrName
+			}
+			if match {
+				delete(claims, k)
+			}
+		}
+		if len(claims) == 0 {
+			delete(p.podMounts, pid)
+		}
+	}
+	if podID != "" {
+		if claims := p.podMounts[podID]; claims != nil {
+			releaseFrom(podID, claims)
+		}
+		return
+	}
+	if ctrID != "" {
+		for pid, claims := range p.podMounts {
+			releaseFrom(pid, claims)
+		}
+	}
 }
 
 // checkSource validates a host mount source against rootdisk path rules and
@@ -427,8 +623,14 @@ func (p *Plugin) checkSource(pod *api.PodSandbox, m *api.Mount, kind string) (st
 	if !p.policy.allowsSource(src) {
 		return "", fmt.Errorf("%s source %q is not under allowed rootdisk prefixes", kind, src)
 	}
-	if p.Policy.KubeletDir != "" && len(p.Policy.AllowedRootdiskPrefixes) == 0 {
-		if err := ValidateKubeletPodVolumePath(src, p.Policy.KubeletDir, pod.GetUid()); err != nil {
+	if p.Policy.KubeletDir != "" && (len(p.Policy.AllowedRootdiskPrefixes) == 0 || MatchPathPrefix(src, p.Policy.KubeletDir)) {
+		var err error
+		if kind == "rootdisk" {
+			err = ValidateKubeletRootDiskVolumePath(src, p.Policy.KubeletDir, pod.GetUid(), p.Policy.AllowEmptyDir)
+		} else {
+			err = ValidateKubeletPodVolumePath(src, p.Policy.KubeletDir, pod.GetUid())
+		}
+		if err != nil {
 			return "", fmt.Errorf("%s %w", kind, err)
 		}
 	}
@@ -444,14 +646,25 @@ func findMount(mounts []*api.Mount, target string) *api.Mount {
 	return nil
 }
 
-// resolveContainerImage picks the base image reference and immutable digest,
-// preferring runtime-provided CRI metadata (ctr.GetImage() and CRI/CRI-O
-// annotations) over Pod annotations so untrusted Pod annotations cannot spoof
-// a pinned digest when the container runtime supplies the real image digest.
+// resolveContainerImage resolves the base image reference and immutable digest.
+// Runtime-provided CRI metadata (ctr.GetImage() and CRI/CRI-O container
+// annotations) takes precedence over Pod annotations; @<algo>:<hex> suffixes on
+// imageRef are always stripped via ExtractImageDigest, and container creation
+// fails closed if both runtime imageDigest and cfg.BaseDigest are non-empty and
+// their normalized digests differ.
 func resolveContainerImage(cfg *ContainerConfig, ctr *api.Container) (imageRef, imageDigest string, err error) {
 	if img := ctr.GetImage(); img != nil {
 		imageRef = strings.TrimSpace(img.GetName())
 		imageDigest = strings.TrimSpace(img.GetDigest())
+	}
+	if imageRef != "" {
+		parsedRef, parsedDigest := ExtractImageDigest(imageRef)
+		imageRef = parsedRef
+		if imageDigest == "" {
+			imageDigest = parsedDigest
+		} else if parsedDigest != "" && canonicalDigest(imageDigest) != canonicalDigest(parsedDigest) {
+			return "", "", fmt.Errorf("embedded digest %q in runtime image %q does not match runtime digest %q", parsedDigest, parsedRef, imageDigest)
+		}
 	}
 
 	if imageRef == "" || imageDigest == "" {
@@ -486,6 +699,13 @@ func resolveContainerImage(cfg *ContainerConfig, ctr *api.Container) (imageRef, 
 		}
 	}
 
+	if imageDigest != "" && cfg.BaseDigest != "" &&
+		canonicalDigest(imageDigest) != canonicalDigest(cfg.BaseDigest) {
+		return "", "", fmt.Errorf(
+			"configured base-digest %q does not match runtime image digest %q",
+			cfg.BaseDigest, imageDigest)
+	}
+
 	// Fall back to explicit Pod annotations only when CRI metadata is absent
 	// (e.g. older containerd versions that do not populate Container.Image).
 	if imageRef == "" {
@@ -495,12 +715,16 @@ func resolveContainerImage(cfg *ContainerConfig, ctr *api.Container) (imageRef, 
 		imageDigest = cfg.BaseDigest
 	}
 
-	// Normalize when imageRef itself carries @sha256:...
-	if imageDigest == "" && imageRef != "" {
+	// Always normalize imageRef so any @<algo>:<hex> suffix is stripped.
+	if imageRef != "" {
 		parsedRef, parsedDigest := ExtractImageDigest(imageRef)
-		if parsedDigest != "" {
-			imageRef = parsedRef
+		imageRef = parsedRef
+		if imageDigest == "" {
 			imageDigest = parsedDigest
+		} else if parsedDigest != "" && canonicalDigest(imageDigest) != canonicalDigest(parsedDigest) {
+			return "", "", fmt.Errorf(
+				"embedded digest %q in image reference %q does not match digest %q",
+				parsedDigest, parsedRef, imageDigest)
 		}
 	}
 	if err := validateImageRef(imageRef); err != nil {
