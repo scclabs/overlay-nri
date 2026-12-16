@@ -321,6 +321,7 @@ func assembleRootfs(bundle, rootfs string, opts HookOptions, ownerUID, ownerGID 
 		unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, stageTmpfsOpts)
 	_ = unix.Close(stageFD)
 	if mountErr != nil {
+		_ = unix.Unlinkat(bundleFD, ".overlay-nri-stage", unix.AT_REMOVEDIR)
 		_ = unix.Close(bundleFD)
 		return fmt.Errorf("mount stage tmpfs: %w", mountErr)
 	}

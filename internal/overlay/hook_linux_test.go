@@ -128,7 +128,9 @@ func TestPrepareRootDiskPinAndReset(t *testing.T) {
 		t.Fatalf("normalized digest rejected: %v", err)
 	}
 
-	// 4. Metadata recording an unsupported xattr namespace is refused.
+	// 4. Metadata recording an unsupported xattr namespace or corrupt JSON is
+	// refused on normal prepare, but recovered by explicit Reset (or advancing
+	// ResetGeneration for legacy xattrNamespace).
 	metaPath := filepath.Join(root, MetaDir, BaseImageFile)
 	good, err := os.ReadFile(metaPath)
 	if err != nil {
@@ -140,8 +142,25 @@ func TestPrepareRootDiskPinAndReset(t *testing.T) {
 	if _, err := prep(root, "ubuntu:24.04", "sha256:aaa", false); err == nil || !strings.Contains(err.Error(), "xattrNamespace") {
 		t.Fatalf("expected unsupported xattrNamespace error, got %v", err)
 	}
+	// Advancing reset-generation recovers a legacy trusted xattrNamespace volume.
+	if m, err := PrepareRootDisk(root, PrepareOptions{ImageRef: "ubuntu:24.04", ImageDigest: "sha256:aaa", ResetGeneration: "gen-migrate"}); err != nil || m.XattrNamespace != XattrNamespaceUser {
+		t.Fatalf("reset-generation recovery from trusted xattrNamespace failed: meta=%+v err=%v", m, err)
+	}
+	// Explicit reset recovers corrupt base-image.json, while reset=false refuses it.
+	if err := os.WriteFile(metaPath, []byte(`{corrupt`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prep(root, "ubuntu:24.04", "sha256:aaa", false); err == nil {
+		t.Fatal("expected corrupt base-image.json error when reset=false")
+	}
+	if m, err := prep(root, "ubuntu:24.04", "sha256:aaa", true); err != nil || m.XattrNamespace != XattrNamespaceUser {
+		t.Fatalf("reset=true recovery from corrupt base-image.json failed: meta=%+v err=%v", m, err)
+	}
 	if err := os.WriteFile(metaPath, good, 0o600); err != nil {
 		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, UpperDir, "data.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatalf("rewrite upper: %v", err)
 	}
 
 	// 5. Reset handles 0000-mode directories, bumps RebaseCount, pins the new digest.

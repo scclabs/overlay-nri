@@ -30,6 +30,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+var errMetaCorrupt = errors.New("corrupt base-image metadata")
+
 const (
 	resetTrashPrefix = ".reset-trash-"
 	maxMetaFileSize  = 1 << 20
@@ -97,16 +99,13 @@ func prepareRootDiskLocked(rootDisk string, opts PrepareOptions) (BaseImageMeta,
 	sweepMetaTmpAt(metaFD)
 	existing, err := readBaseImageMetaAt(metaFD)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		_ = unix.Close(metaFD)
-		_ = unix.Close(targetFD)
-		return BaseImageMeta{}, -1, -1, err
-	}
-	if existing != nil && existing.XattrNamespace != "" && existing.XattrNamespace != XattrNamespaceUser {
-		_ = unix.Close(metaFD)
-		_ = unix.Close(targetFD)
-		return BaseImageMeta{}, -1, -1, fmt.Errorf(
-			"%s/%s records unsupported xattrNamespace %q (only %q is supported); reset the volume",
-			MetaDir, BaseImageFile, existing.XattrNamespace, XattrNamespaceUser)
+		if opts.Reset && errors.Is(err, errMetaCorrupt) {
+			existing = nil
+		} else {
+			_ = unix.Close(metaFD)
+			_ = unix.Close(targetFD)
+			return BaseImageMeta{}, -1, -1, err
+		}
 	}
 
 	meta, err := prepareLocked(targetFD, metaFD, existing, opts)
@@ -167,6 +166,11 @@ func prepareLocked(targetFD, metaFD int, existing *BaseImageMeta, opts PrepareOp
 	generationChanged := opts.ResetGeneration != "" && (existing == nil || existing.ResetGeneration != opts.ResetGeneration)
 	if opts.Reset || (generationChanged && (!upperEmpty || !workEmpty || existing != nil)) {
 		return resetAt(targetFD, metaFD, existing, opts)
+	}
+	if existing != nil && existing.XattrNamespace != "" && existing.XattrNamespace != XattrNamespaceUser {
+		return BaseImageMeta{}, fmt.Errorf(
+			"%s/%s records unsupported xattrNamespace %q (only %q is supported); reset the volume",
+			MetaDir, BaseImageFile, existing.XattrNamespace, XattrNamespaceUser)
 	}
 	if err := ensureOverlayDirsAt(targetFD); err != nil {
 		return BaseImageMeta{}, err
@@ -350,7 +354,7 @@ func readBaseImageMetaAt(metaFD int) (*BaseImageMeta, error) {
 	}
 	var meta BaseImageMeta
 	if err := json.Unmarshal(data, &meta); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", BaseImageFile, err)
+		return nil, fmt.Errorf("parse %s: %w: %w", BaseImageFile, errMetaCorrupt, err)
 	}
 	return &meta, nil
 }
