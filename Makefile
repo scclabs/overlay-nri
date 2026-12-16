@@ -2,10 +2,19 @@ IMG ?= ghcr.io/scclabs/overlay-nri:latest
 GOARCH ?= amd64
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 
-.PHONY: test vet lint build docker-build docker-push helm-lint
+.PHONY: test e2e e2e-docker e2e-k8s vet lint build docker-build docker-push helm-lint
 
 test:
 	go test -race ./...
+
+e2e:
+	go test -v -race -count=1 ./test/e2e
+
+e2e-docker:
+	docker run --rm --privileged -v "$(CURDIR):/src" -v "$$(go env GOMODCACHE):/go/pkg/mod" -w /src golang:1.26 go test -v -race -count=1 ./test/e2e
+
+e2e-k8s:
+	OVERLAY_NRI_K8S_E2E=1 go test -v -count=1 -timeout 15m ./test/e2e -run TestK8sE2E
 
 vet:
 	go vet ./...
